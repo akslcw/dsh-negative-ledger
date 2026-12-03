@@ -125,6 +125,47 @@ export interface CommandDependency {
   files: string[]
 }
 
+/**
+ * One shell-command recording rule. Rules classify a failed command BEFORE it
+ * becomes a fact; they never change the fingerprint, evidence, TTL, lease, or
+ * verdict semantics.
+ *
+ * Matching is lexical, not semantic: the command head is taken after skipping
+ * leading `NAME=value` assignments and stripping a path prefix, then the
+ * leading tokens are compared exactly (case-sensitive) as a prefix. No shell
+ * evaluation, globbing, pipe parsing, or natural-language inference happens.
+ */
+export interface CommandRecordingRule {
+  /** Command tools this rule applies to (e.g. `['bash']`); omitted = every command tool. */
+  tools?: readonly string[]
+  /**
+   * Leading command tokens to match. Omitted matches every command. Tokens are
+   * exact; trailing arguments are ignored (`['npm','test']` matches
+   * `npm test -- --watch`).
+   */
+  commandTokens?: readonly string[]
+  /** Non-zero exit codes this rule applies to; omitted = every non-zero exit. */
+  exitCodes?: readonly number[]
+  /** Whether a matching failure is recorded or skipped. */
+  action: 'record' | 'skip'
+  /**
+   * Literal, case-insensitive stderr substrings that turn this `record` rule
+   * into a skip (for example a test runner failing to load its own config
+   * before running any test). Only valid with `action: 'record'`.
+   */
+  skipWhenStderr?: readonly string[]
+}
+
+/** Per-command recording policy for shell tools; built-in defaults cover common tools. */
+export interface CommandRecordingPolicy {
+  /** Action for a command no rule matches. Default `record` (0.2.0 baseline). */
+  defaultAction?: 'record' | 'skip'
+  /** Rules evaluated in order, before the built-in defaults; first match wins. */
+  rules?: CommandRecordingRule[]
+  /** Replace the built-in defaults instead of appending them. Default `false`. */
+  replaceDefaults?: boolean
+}
+
 export interface LedgerPolicyConfig {
   /** Enforcement mode. `off` disables interception and recording; default `warn`. */
   mode?: 'off' | 'warn' | 'block'
@@ -132,6 +173,13 @@ export interface LedgerPolicyConfig {
   commandTools?: string[]
   /** Tracked tools whose `FS_NOT_FOUND` failures are recorded as `file_missing`. Default `['read']`. */
   readTools?: string[]
+  /**
+   * How failed shell commands are classified before recording. Built-in
+   * defaults skip expected-non-zero exits (`grep`/`rg` no-match, `diff`
+   * differences, test-runner setup failures, HTTP 4xx/5xx) while still
+   * recording genuine command/test failures. See RETRY-CONTRACT.md.
+   */
+  commandRecording?: CommandRecordingPolicy
   /**
    * Tracked tools whose routed patch failures are recorded whole as one
    * `command_failed` fact per call (the patch text is the fingerprint; it
@@ -290,6 +338,188 @@ interface LeaseGrant {
 /** Routed error codes that prove an `apply_patch` call failed as a patch. */
 const PATCH_ERROR_CODES: ReadonlySet<string> = new Set(['FS_PATCH_MISMATCH', 'FS_SAME_TARGET', 'FS_ALREADY_EXISTS'])
 
+/** Literal stderr markers of a test runner that failed to start, not a red test. */
+const TEST_RUNNER_SETUP_SIGNATURES: readonly string[] = [
+  'failed to load config',
+  'failed to load the config',
+  'cannot find config',
+  'no test files found',
+  'no tests found',
+  'missing script',
+  'no test specified',
+]
+/** Jest/vitest setup markers (no package-script wording). */
+const JEST_VITEST_SETUP_SIGNATURES: readonly string[] = [
+  'failed to load config',
+  'failed to load the config',
+  'cannot find config',
+  'no test files found',
+  'no tests found',
+]
+/** `go test` build/setup failures are reported with exit 1, like a red test. */
+const GO_TEST_BUILD_SIGNATURES: readonly string[] = [
+  'build failed',
+  '[build failed]',
+  'build constraints exclude all go files',
+  'no go files',
+]
+/** `cargo test` returns 101 for both a red test and a compile error. */
+const CARGO_TEST_BUILD_SIGNATURES: readonly string[] = ['could not compile', 'error[e']
+
+/**
+ * Built-in shell recording table. Centralized data, not scattered `if`
+ * branches; `commandRecording.rules` is evaluated before this list and
+ * `replaceDefaults: true` removes it.
+ */
+export const DEFAULT_COMMAND_RECORDING_RULES: readonly CommandRecordingRule[] = [
+  // Invocation errors: the command never ran with its own failure semantics.
+  { exitCodes: [126, 127], action: 'skip' },
+  // Search/compare tools whose non-zero exits are normal results.
+  { commandTokens: ['grep'], exitCodes: [1, 2], action: 'skip' },
+  { commandTokens: ['rg'], exitCodes: [1, 2], action: 'skip' },
+  { commandTokens: ['diff'], exitCodes: [1, 2], action: 'skip' },
+  { commandTokens: ['find'], exitCodes: [1], action: 'skip' },
+  // Test runners: record a red test, skip runner/setup failures.
+  { commandTokens: ['pytest'], exitCodes: [2, 3, 4, 5], action: 'skip' },
+  { commandTokens: ['python', '-m', 'pytest'], exitCodes: [2, 3, 4, 5], action: 'skip' },
+  { commandTokens: ['python3', '-m', 'pytest'], exitCodes: [2, 3, 4, 5], action: 'skip' },
+  { commandTokens: ['pytest'], exitCodes: [1], action: 'record' },
+  { commandTokens: ['go', 'test'], exitCodes: [2], action: 'skip' },
+  { commandTokens: ['go', 'test'], exitCodes: [1], action: 'record', skipWhenStderr: GO_TEST_BUILD_SIGNATURES },
+  { commandTokens: ['cargo', 'test'], exitCodes: [101], action: 'record', skipWhenStderr: CARGO_TEST_BUILD_SIGNATURES },
+  { commandTokens: ['npm', 'test'], exitCodes: [1], action: 'record', skipWhenStderr: TEST_RUNNER_SETUP_SIGNATURES },
+  { commandTokens: ['npm', 'run', 'test'], exitCodes: [1], action: 'record', skipWhenStderr: TEST_RUNNER_SETUP_SIGNATURES },
+  { commandTokens: ['pnpm', 'test'], exitCodes: [1], action: 'record', skipWhenStderr: TEST_RUNNER_SETUP_SIGNATURES },
+  { commandTokens: ['pnpm', 'run', 'test'], exitCodes: [1], action: 'record', skipWhenStderr: TEST_RUNNER_SETUP_SIGNATURES },
+  { commandTokens: ['yarn', 'test'], exitCodes: [1], action: 'record', skipWhenStderr: TEST_RUNNER_SETUP_SIGNATURES },
+  { commandTokens: ['yarn', 'run', 'test'], exitCodes: [1], action: 'record', skipWhenStderr: TEST_RUNNER_SETUP_SIGNATURES },
+  { commandTokens: ['jest'], exitCodes: [1], action: 'record', skipWhenStderr: JEST_VITEST_SETUP_SIGNATURES },
+  { commandTokens: ['vitest'], exitCodes: [1], action: 'record', skipWhenStderr: JEST_VITEST_SETUP_SIGNATURES },
+  // Network: transport failures are real; HTTP 4xx/5xx (curl -f exit 22) is
+  // an application response and is skipped by default. Opt in via a rule.
+  { commandTokens: ['curl'], exitCodes: [22], action: 'skip' },
+  { commandTokens: ['curl'], exitCodes: [1, 3], action: 'skip' },
+  { commandTokens: ['curl'], action: 'record' },
+  { commandTokens: ['wget'], exitCodes: [8], action: 'skip' },
+  { commandTokens: ['wget'], action: 'record' },
+]
+
+interface ResolvedCommandRecording {
+  defaultAction: 'record' | 'skip'
+  rules: readonly CommandRecordingRule[]
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null ? value as Record<string, unknown> : undefined
+}
+
+/** Lexical command head: skip leading env assignments and a path prefix, keep up to 8 tokens. */
+function commandHeadTokens(command: string): string[] {
+  const words: string[] = []
+  let index = 0
+  while (index < command.length && words.length < 8) {
+    while (index < command.length && /\s/.test(command[index]!)) index += 1
+    if (index >= command.length || ';&|()<>'.includes(command[index]!)) break
+    let word = ''
+    let quoted = false
+    while (index < command.length) {
+      const char = command[index]!
+      if (/\s/.test(char) || ';&|()<>'.includes(char)) break
+      if (char === '"' || char === "'") {
+        const quote = char
+        quoted = true
+        index += 1
+        while (index < command.length && command[index] !== quote) {
+          if (quote === '"' && command[index] === '\\' && index + 1 < command.length) {
+            word += command[index + 1]!
+            index += 2
+            continue
+          }
+          word += command[index]!
+          index += 1
+        }
+        if (index < command.length) index += 1
+        continue
+      }
+      if (char === '\\' && index + 1 < command.length) {
+        word += command[index + 1]!
+        index += 2
+        continue
+      }
+      word += char
+      index += 1
+    }
+    if (word === '' && !quoted) break
+    words.push(word)
+  }
+  let start = 0
+  while (start < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[start]!)) start += 1
+  const head = words.slice(start)
+  if (head.length === 0) return []
+  const first = head[0]!
+  head[0] = (first.split(/[\\/]/).pop() ?? first).replace(/\.(exe|cmd|bat|ps1)$/i, '')
+  return head
+}
+
+function commandTokensMatch(tokens: readonly string[], prefix: readonly string[] | undefined): boolean {
+  if (prefix === undefined) return true
+  if (tokens.length < prefix.length) return false
+  return prefix.every((token, index) => tokens[index] === token)
+}
+
+function stderrMatchesAny(text: string, signatures: readonly string[] | undefined): boolean {
+  if (signatures === undefined || signatures.length === 0) return false
+  const lowered = text.toLowerCase()
+  return signatures.some(signature => lowered.includes(signature.toLowerCase()))
+}
+
+function assertStringArray(value: unknown, label: string): asserts value is string[] {
+  if (!Array.isArray(value) || value.length === 0 || value.some(entry => typeof entry !== 'string' || entry === '')) {
+    throw new Error(`negative-ledger: ${label} must be a non-empty array of non-empty strings`)
+  }
+}
+
+function validateCommandRecordingRule(value: unknown, index: number): asserts value is CommandRecordingRule {
+  const rule = asRecord(value)
+  const label = `commandRecording.rules[${index}]`
+  if (rule === undefined) throw new Error(`negative-ledger: ${label} must be an object`)
+  if (rule.action !== 'record' && rule.action !== 'skip') {
+    throw new Error(`negative-ledger: ${label}.action must be "record" or "skip"`)
+  }
+  if (rule.tools !== undefined) assertStringArray(rule.tools, `${label}.tools`)
+  if (rule.commandTokens !== undefined) assertStringArray(rule.commandTokens, `${label}.commandTokens`)
+  if (rule.exitCodes !== undefined) {
+    if (!Array.isArray(rule.exitCodes) || rule.exitCodes.length === 0
+      || rule.exitCodes.some(code => !Number.isInteger(code) || code < 1)) {
+      throw new Error(`negative-ledger: ${label}.exitCodes must be a non-empty array of positive integers`)
+    }
+  }
+  if (rule.skipWhenStderr !== undefined) {
+    if (rule.action !== 'record') throw new Error(`negative-ledger: ${label}.skipWhenStderr requires action "record"`)
+    assertStringArray(rule.skipWhenStderr, `${label}.skipWhenStderr`)
+  }
+}
+
+function parseCommandRecording(policy: CommandRecordingPolicy | undefined): ResolvedCommandRecording {
+  if (policy === undefined) return { defaultAction: 'record', rules: DEFAULT_COMMAND_RECORDING_RULES }
+  const record = asRecord(policy)
+  if (record === undefined) throw new Error('negative-ledger: commandRecording must be an object')
+  const defaultAction = record.defaultAction ?? 'record'
+  if (defaultAction !== 'record' && defaultAction !== 'skip') {
+    throw new Error('negative-ledger: commandRecording.defaultAction must be "record" or "skip"')
+  }
+  if (record.replaceDefaults !== undefined && typeof record.replaceDefaults !== 'boolean') {
+    throw new Error('negative-ledger: commandRecording.replaceDefaults must be a boolean')
+  }
+  if (record.rules !== undefined && !Array.isArray(record.rules)) {
+    throw new Error('negative-ledger: commandRecording.rules must be an array')
+  }
+  const userRules = (record.rules ?? []) as unknown[]
+  userRules.forEach(validateCommandRecordingRule)
+  const rules = record.replaceDefaults === true ? userRules : [...userRules, ...DEFAULT_COMMAND_RECORDING_RULES]
+  return { defaultAction, rules: rules as CommandRecordingRule[] }
+}
+
 export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfig = {}): PolicyCallbacks {
   const mode = config.mode ?? 'warn'
   if (mode !== 'off' && mode !== 'warn' && mode !== 'block') {
@@ -316,6 +546,7 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
     throw new Error(`negative-ledger: invalid commandEvidenceMaxAgeMs ${commandEvidenceMaxAgeMs} — must be an integer >= 1`)
   }
   const commandDependencyIndex = parseCommandDependencies(config.commandDependencies)
+  const commandRecording = parseCommandRecording(config.commandRecording)
   const commandTools = new Set(config.commandTools ?? ['bash', 'pwsh'])
   const readTools = new Set(config.readTools ?? ['read'])
   const patchTools = new Set(config.patchTools ?? ['apply_patch'])
@@ -570,6 +801,36 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
   }
 
   /**
+   * Whether a failed shell command is a fact the ledger should record. This is
+   * the only classification gate; it reads the exit code, the lexical command
+   * head, optional literal stderr markers, and the shell result's
+   * cancellation/sandbox flags. It never changes the fingerprint or evidence.
+   */
+  function recordsCommandFailure(
+    exec: ExecLike,
+    command: string,
+    value: Record<string, unknown> | null,
+    exitCode: number,
+  ): boolean {
+    // A cancelled or sandbox-rejected invocation did not run to its own
+    // failure semantics; recording it would be a false positive.
+    if (value?.aborted === true) return false
+    const sandbox = asRecord(value?.sandbox)
+    if (sandbox?.denied === true || sandbox?.runnerFailed === true) return false
+    const stderr = asRecord(value?.stderr)
+    const stderrText = typeof stderr?.text === 'string' ? stderr.text : ''
+    const tokens = commandHeadTokens(command)
+    for (const rule of commandRecording.rules) {
+      if (rule.tools !== undefined && !rule.tools.includes(exec.name)) continue
+      if (rule.exitCodes !== undefined && !rule.exitCodes.includes(exitCode)) continue
+      if (!commandTokensMatch(tokens, rule.commandTokens)) continue
+      if (rule.action === 'record' && stderrMatchesAny(stderrText, rule.skipWhenStderr)) return false
+      return rule.action === 'record'
+    }
+    return commandRecording.defaultAction === 'record'
+  }
+
+  /**
    * Detect the failure a settled call proves, if any, as a store FactInput.
    * `dependencyWitnesses` are the pre-dispatch command snapshot (empty when
    * the invocation declared no dependency or its snapshot was incomplete).
@@ -583,6 +844,7 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
       const value = (result.value ?? null) as Record<string, unknown> | null
       const exitCode = value?.exitCode
       if (typeof exitCode !== 'number' || exitCode === 0) return undefined
+      if (!recordsCommandFailure(exec, args.command, value, exitCode)) return undefined
       const stderr = value?.stderr as { text?: unknown } | undefined
       const stderrText = sanitize(typeof stderr?.text === 'string' ? stderr.text : '').slice(0, 200)
       return {

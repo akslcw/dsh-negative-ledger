@@ -24,9 +24,11 @@ export { SqliteLedgerStore } from './store-sqlite.ts'
 export type { SqliteLedgerStoreOptions } from './store-sqlite.ts'
 export { runCli } from './cli.ts'
 export type { CliResult } from './cli.ts'
-export { apply, createLedgerPolicy, name, inject } from './plugin.ts'
+export { apply, createLedgerPolicy, DEFAULT_COMMAND_RECORDING_RULES, name, inject } from './plugin.ts'
 export type {
   CommandDependency,
+  CommandRecordingPolicy,
+  CommandRecordingRule,
   Config,
   ContextMessage,
   DshContextLike,

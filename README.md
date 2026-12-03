@@ -96,6 +96,15 @@ Override the row by `id` in a later layer (your profile's `cordis.patch.yml`) â€
     commandTools: [bash, pwsh]   # recorded as command_failed
     readTools: [read]            # recorded as file_missing
     patchTools: [apply_patch]   # recorded whole as command_failed
+    commandRecording:            # per-command shell policy; defaults built in
+      defaultAction: record
+      rules:
+        - commandTokens: [grep]
+          exitCodes: [1, 2]      # no match / search error: not a fact
+          action: skip
+        - commandTokens: [rg]
+          exitCodes: [1, 2]
+          action: skip
 ```
 
 - The store connection and the background invalidation queue are owned by the plugin fiber: disposal drains the queue and closes the store (HMR-safe).
@@ -103,6 +112,7 @@ Override the row by `id` in a later layer (your profile's `cordis.patch.yml`) â€
 - `warn` (default): attaches `additionalContexts` on `tools/post-execute`; never blocks, never rewrites tool results.
 - `block`: denies at `tools/pre-execute` before dispatch. Denied calls still flow through post-execute and are recognized by the plugin's own denial prefix, so one attempt is never double-counted.
 - Auto-recorded command facts carry a short `after` TTL (`commandRetryAfterMs`, default 5 minutes): `block` mode releases them automatically instead of locking a command forever on transient failures. `never`/`manual` are reserved for facts an explicit, trusted author recorded.
+- `commandRecording` classifies a failed shell command before recording: expected-non-zero results (`grep`/`rg` no-match, `diff` differences, test-runner setup failures, HTTP 4xx/5xx) create no fact, while genuine command/test failures still do. It changes only what enters the ledger; fingerprint, evidence, TTL, and lease semantics are unchanged. See [RETRY-CONTRACT.md](RETRY-CONTRACT.md).
 - `off`: disables recording and interception entirely.
 - `fs/observed` events (`present` with version, or `absent`) map one-to-one onto `file-state` precondition witnesses; the emitting execution is correlated so a model-supplied path (scoped by the session cwd) and the backend's resolved `displayPath` witness the same fact; every observation change drives invalidation, so file hashing is never needed. Observations are emitted on reads (hit and miss) and on mutations (write/edit/apply_patch) alike; the host does not require a file to be observed before it is written (no read-before-write gate), so a `file_missing` fact is also released by the observation a first write itself emits.
 - Successful tool results resolve the fact through settlement or a lease-free transition â€” the reminder is withdrawn after a working retry.
@@ -147,7 +157,7 @@ Failure records use pre-dispatch evidence, never retroactively captured observat
 
 - **Single-writer JSONL (legacy)**: `backend: jsonl` keeps the v0 single-process store for migrations and debugging; concurrent multi-process writers are unsupported there. The default `backend: sqlite` is the transactional WAL store with unique indexes, idempotent operation receipts, and crash recovery.
 - Command fingerprints use the calling agent's session cwd; a sandbox-policy workspace-root override is not visible to the plugin. Raw command text is preserved (no whitespace collapsing) so semantically different shell programs never collide, but equivalent re-spellings do.
-- A non-zero exit does not always disprove a path (e.g. `grep` exits 1 for "no match"); the short TTL and the warn-default posture bound the damage, but per-tool recording policy is deferred.
+- Shell recording is per-command: `commandRecording` ships defaults that skip expected-non-zero exits (`grep`/`rg` 1â€“2, `diff` 1â€“2, `find` 1, test-runner setup failures, curl/wget HTTP 4xx/5xx) while still recording genuine failures. Compound/wrapped commands fall back to `defaultAction` (record); see [RETRY-CONTRACT.md](RETRY-CONTRACT.md).
 - v0 matches exact fingerprints only; no semantic similarity.
 - `approach_rejected` and `api_unavailable` kinds exist in the model but are not wired to tools yet.
 - Token savings are deliberately not estimated here; the trajectory lab (#4) owns A/B and replay diffs.

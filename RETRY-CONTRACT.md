@@ -83,6 +83,73 @@ local to each policy instance; after restart or in another process, fresh
 observations must arrive again to support early retry. The ledger is shared;
 the in-memory observation cache is not.
 
+## Per-command recording policy
+
+A non-zero shell exit does not always disprove a path. `commandRecording`
+classifies a failed shell command before `recordFact`; it does not change the
+fingerprint, evidence, TTL, lease, or verdict semantics. A skipped failure
+creates no fact, so no warning, denial, or duplicate counter follows.
+
+Matching key: `(tool, command head, exit code, optional literal stderr
+substring)`. The command head is lexical: leading `NAME=value` assignments are
+skipped, a path prefix is stripped, and the remaining leading tokens are
+matched exactly (case-sensitive) as a prefix; trailing arguments are ignored.
+No shell evaluation, globbing, pipe parsing, or semantic inference is performed.
+Rules run in order and the first match wins. User rules run before the built-in
+defaults; `replaceDefaults: true` removes the defaults. `defaultAction`
+(default `record`) applies when no rule matches. `skipWhenStderr` is a literal
+case-insensitive substring match and requires `action: record`.
+
+| Class | Default | Condition | Reason |
+|---|---|---|---|
+| generic shell | record | a non-zero numeric exit not matched by another rule (typically `1–125`) | the command ran and failed |
+| shell `126` / `127` | skip | — | not executable / command not found are invocation errors, not disproven paths |
+| shell signal / abort / null exit | skip | `signal != null`, `aborted`, `exitCode == null` | not a normal command failure (unchanged) |
+| shell sandbox denial / runner failure | skip | `value.sandbox.denied` / `runnerFailed` | policy rejection or runner fault, not a disproven path |
+| `grep` / `rg` | skip | exit `1`, `2` | 1 = no match; 2 = search/usage error |
+| `diff` | skip | exit `1`, `2` | 1 = files differ; 2 = I/O or usage error |
+| `find` | skip | exit `1` | partial path errors; results may still be valid |
+| `pytest` | conditional | `1` record; `2/3/4/5` skip | 1 = red tests; 2–5 = interrupt/internal/usage/no tests |
+| `go test` | conditional | `1` record unless stderr shows a build failure; `2` skip | red test and build failure share exit 1 |
+| `cargo test` | conditional | `101` record unless stderr shows a compile error | red test and compile error share exit 101 |
+| `npm`/`pnpm`/`yarn` `test` | conditional | `1` record unless stderr shows a setup failure | script/runner failure and red test share exit 1 |
+| `jest` / `vitest` | conditional | `1` record unless stderr shows a setup failure | red test and config failure share exit 1 |
+| `curl` | conditional | `1`, `3`, `22` skip; other non-zero record | transport failures are real; HTTP 4xx/5xx (`-f` exit 22) is an application response |
+| `wget` | conditional | `8` skip; other non-zero record | 8 is a server error response; network failures record |
+| `read` | record only `FS_NOT_FOUND` | unchanged | other filesystem errors are not “file absent” |
+| `apply_patch` | record the three patch codes | unchanged, whole patch | per-file gating is a later change |
+| untracked tools | skip | — | only command/read/patch tool families are tracked |
+
+```yaml
+commandRecording:
+  defaultAction: record
+  rules:
+    - commandTokens: [grep]
+      exitCodes: [1, 2]
+      action: skip
+    - commandTokens: [npm, test]
+      exitCodes: [1]
+      action: record
+      skipWhenStderr: [missing script, failed to load config]
+```
+
+Built-in defaults cover `grep`/`rg`/`diff`/`find`, the common test runners and
+package-manager test scripts, `curl`, and `wget`; the full table lives in
+`DEFAULT_COMMAND_RECORDING_RULES` in `src/plugin.ts`. `skipWhenStderr` defaults
+are deliberately minimal and literal (`build failed`, `could not compile`,
+`error[e`, `missing script`, `no test specified`, `failed to load config`,
+`cannot find config`, `no test files found`, `no tests found`).
+
+Known limit: compound or wrapped commands (`cd x && grep`, `sudo grep`,
+`bash -c 'grep ...'`) present a first head outside the table and therefore fall
+back to `defaultAction` (record by default). This change does not parse shell
+structure; add an explicit rule for a wrapper when that matters.
+
+A harness timeout that leaves `exitCode` null remains unrecorded (unchanged);
+an OS `timeout` command's numeric `124` is an ordinary non-zero exit under the
+generic shell rule. DSH-native `grep`/`glob` tools are not `commandTools` and are
+not touched by this policy; it applies to shell invocations (`bash`/`pwsh`).
+
 ## Notification policy
 
 - Messages distinguish absent preconditions, incomplete current evidence,
