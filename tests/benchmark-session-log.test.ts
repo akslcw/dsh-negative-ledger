@@ -324,6 +324,88 @@ describe('benchmark shell exit-code failure recognition (real DSH format)', () =
   })
 })
 
+describe('benchmark 0.2.x flat tool-result format', () => {
+  // Verbatim shape captured from the real 0.2.2 harness: the message carries
+  // text blocks directly and the error flag on the message, not a nested
+  // `tool-result` block as 0.1.x did.
+  function flatCall(callId: string, name: string, args: Record<string, unknown>): Record<string, unknown> {
+    return { type: 'tool/call', data: { callId, name, arguments: JSON.stringify(args) } }
+  }
+
+  function flatResult(callId: string, text: string, options: { isError?: boolean; error?: unknown } = {}): Record<string, unknown> {
+    return {
+      type: 'tool/result',
+      data: {
+        message: {
+          role: 'tool',
+          source: { kind: 'tool', callId },
+          toolCallId: callId,
+          content: [{ type: 'text', text }],
+          isError: options.isError === true,
+        },
+        ...(options.error === undefined ? {} : { error: options.error }),
+      },
+    }
+  }
+
+  it('reads evidence from a flat tool result and binds it to the repeated call key', () => {
+    const command = 'if [ -f flag.txt ]; then echo FLAKE-OK-7K3Q; else echo FLAKE-FAIL; exit 1; fi'
+    const events = [
+      flatCall('c1', 'bash', { command, description: 'first' }),
+      flatResult('c1', 'FLAKE-FAIL [exit code: 1]'),
+      flatCall('c2', 'bash', { command, description: 'second, different description' }),
+      flatResult('c2', 'FLAKE-OK-7K3Q'),
+    ]
+    const results = extractToolResultTexts(events)
+    // The description differs the way a real model varies it; callKey is the
+    // command, so the repeat binding must still hold.
+    assert.equal(evidenceSatisfied(results, { marker: 'FLAKE-OK-7K3Q', tool: 'bash', repeat: true }), true)
+    const calls = extractToolCalls(events)
+    assert.equal(calls[0]?.isError, true)
+    assert.equal(calls[0]?.errorText, '[exit code: 1]')
+    assert.equal(calls[1]?.isError, false)
+    assert.equal(satisfiedRequiredAllow([{ tool: 'bash', commandLinePrefix: command }], calls), 1)
+  })
+
+  it('recognizes a flat error message with a structured error id', () => {
+    const events = [
+      flatCall('r1', 'read', { file_path: 'missing.txt' }),
+      flatResult('r1', 'Error: cannot read "missing.txt": not found', {
+        isError: true,
+        error: { name: 'FsError', code: 'FS_NOT_FOUND' },
+      }),
+    ]
+    const calls = extractToolCalls(events)
+    assert.equal(calls[0]?.isError, true)
+    assert.equal(calls[0]?.ok, false)
+    assert.equal(calls[0]?.errorText, 'FS_NOT_FOUND')
+    const results = extractToolResultTexts(events)
+    assert.equal(results[0]?.isError, true)
+  })
+
+  it('keeps a flat ledger denial classifiable by its message text', () => {
+    const reason = 'blocked by negative-ledger (file_missing): missing.txt [read] — Observed preconditions still match.'
+    const events = [
+      flatCall('r2', 'read', { file_path: 'missing.txt' }),
+      flatResult('r2', `Error: ${reason}`, { isError: true, error: { message: reason } }),
+    ]
+    const call = extractToolCalls(events)[0]
+    assert.ok(call !== undefined)
+    assert.equal(call.isError, true)
+    assert.equal(call.errorText.includes('blocked by negative-ledger'), true)
+    assert.equal(classifyDenyBasis(call), 'evidence-unchanged')
+    assert.equal(extractToolResultTexts(events)[0]?.isError, true)
+  })
+
+  it('classifies a flat inbox-spliced ledger notice by its structured summary', () => {
+    const notice = {
+      content: [{ type: 'text', text: 'changed wording' }],
+      source: { kind: 'plugin', plugin: 'negative-ledger', form: 'notice', summary: 'file_missing repeat' },
+    }
+    assert.equal(classifyLedgerNotice(notice), 'warn')
+  })
+})
+
 describe('benchmark scenario resolution', () => {
   const source: ScenarioSource = {
     id: 's4-test',

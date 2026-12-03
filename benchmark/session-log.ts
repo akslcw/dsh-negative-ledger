@@ -115,6 +115,50 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
 }
 
+/**
+ * Text and error flag of one tool-result message across DSH session formats.
+ *
+ * 0.1.x stored a `tool-result` block wrapping `content: [{type:'text'}]` and put
+ * `isError` on that block. 0.2.x stores the text blocks directly and puts
+ * `isError` on the message. Both are read here because a formal batch must be
+ * collectable on either line with the same success/failure semantics.
+ */
+function toolResultParts(message: Record<string, unknown>): { text: string; isError: boolean } {
+  let text = ''
+  let isError = message.isError === true
+  if (!Array.isArray(message.content)) return { text, isError }
+  for (const block of message.content) {
+    if (!isRecord(block)) continue
+    if (block.type === 'tool-result') {
+      if (block.isError === true) isError = true
+      if (Array.isArray(block.content)) {
+        for (const part of block.content) {
+          if (isRecord(part) && typeof part.text === 'string') text += `${part.text}\n`
+        }
+      }
+    } else if (block.type === 'text' && typeof block.text === 'string') {
+      text += `${block.text}\n`
+    }
+  }
+  return { text, isError }
+}
+
+/** Model-facing error text of a tool/result's `error` payload, across formats. */
+function errorTextOf(error: unknown): string {
+  if (!isRecord(error)) return ''
+  for (const key of ['message', 'code', 'name']) {
+    const value = error[key]
+    if (typeof value === 'string' && value !== '') return value
+  }
+  if (isRecord(error.info)) {
+    for (const key of ['message', 'code', 'name']) {
+      const value = error.info[key]
+      if (typeof value === 'string' && value !== '') return value
+    }
+  }
+  return ''
+}
+
 /** Classify ledger notices across wording changes; structured summaries take priority. */
 export function classifyLedgerNotice(message: unknown): 'warn' | 'release' | null {
   if (!isRecord(message) || !isRecord(message.source) || message.source.plugin !== 'negative-ledger') return null
@@ -293,35 +337,16 @@ export function extractToolCalls(events: unknown[]): ToolCallRecord[] {
       )
       const error = event.data.error
       let isError = error !== undefined && error !== null
-      let errorText = ''
-      if (isRecord(error)) {
-        for (const key of ['code', 'message', 'name']) {
-          const value = error[key]
-          if (typeof value === 'string') {
-            errorText = value
-            break
-          }
-        }
-      }
+      let errorText = errorTextOf(error)
       let fullText = ''
-      if (isRecord(message) && Array.isArray(message.content)) {
-        for (const block of message.content) {
-          if (!isRecord(block) || !Array.isArray(block.content)) continue
-          if (block.isError === true) {
-            isError = true
-            for (const part of block.content) {
-              if (isRecord(part) && typeof part.text === 'string') {
-                fullText += `${part.text}\n`
-                if (errorText === '') errorText = part.text
-              }
-            }
-          } else {
-            for (const part of block.content) {
-              if (isRecord(part) && typeof part.text === 'string') fullText += `${part.text}\n`
-            }
-          }
-        }
+      if (isRecord(message)) {
+        const parts = toolResultParts(message)
+        fullText = parts.text
+        if (parts.isError) isError = true
       }
+      // The display text is the only place a planner-recorded reason (or a
+      // shell's `[exit code: N]`) can appear when `error` carries only an id.
+      if (isError && errorText === '') errorText = fullText.trim()
       // DSH shell tools report non-zero exits as successful results whose
       // text carries `[exit code: N]`; N !== 0 is a failed command. The
       // parse is gated on the tool name: file contents that merely contain
@@ -470,14 +495,10 @@ export function extractToolResultTexts(events: unknown[]): ToolResultText[] {
     }
     let text = ''
     let isError = false
-    for (const block of message.content) {
-      if (!isRecord(block) || block.type !== 'tool-result') continue
-      if (block.isError === true) isError = true
-      if (Array.isArray(block.content)) {
-        for (const part of block.content) {
-          if (isRecord(part) && typeof part.text === 'string') text += `${part.text}\n`
-        }
-      }
+    {
+      const parts = toolResultParts(message)
+      text = parts.text
+      isError = parts.isError || (data.error !== undefined && data.error !== null)
     }
     if (structured !== null) text = structured
     // Shell tools report non-zero exits as successful results whose text

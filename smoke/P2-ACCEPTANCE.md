@@ -116,11 +116,15 @@ timeout 120s npm run smoke:real-dsh -- smoke/host-fixture/node_modules
 ```
 
 `host-fixture/package.json` pins the 41 DeepSeek runtime dependencies and their
-recursive dependency/peer closure: DSH packages **0.1.5-rc.2**, Cordis **4.0.2**,
-Cordis include **1.0.7**, loader **1.0.3**, Cosmokit **1.8.3**, Schemastery
-**3.18.2**. Its lockfile also fixes third-party transitive versions and integrity
-hashes. A clean install added 51 packages and passed all **32 assertions** locally
-on Node **26.8.1**. GitHub execution remains a separate verification.
+recursive dependency/peer closure: DSH packages **0.2.2-rc.5**, Cordis **4.1.0**,
+Cordis include **1.1.0**, loader **1.1.0**, Cosmokit **1.9.0**, Schemastery
+**3.19.0** (in the 0.2 line the Cordis ecosystem ships under the `@deepseek-ai`
+scope). The 0.2 fixture drops `dsh-code-runtime` and `dsh-invariants` and adds
+`dsh-tool-executor-native` and `dsh-working-directory`. Its lockfile also fixes
+third-party transitive versions and integrity hashes. The fixture was installed
+locally (npm reports 78 audited packages) and the smoke passed all **37
+assertions** on Node **26.14.0**. GitHub execution remains a separate
+verification.
 
 The fixture installs only the runtime closure this driver needs; the CLI and
 base profile are unnecessary, so the driver now reports the loaded runtime

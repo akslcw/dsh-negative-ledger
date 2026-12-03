@@ -48,6 +48,24 @@ function readOk(): ResultLike {
   return { isError: false, value: { content: 'text' } }
 }
 
+const PATCH_TEXT = '*** Begin Patch\n*** Update File: x.txt\n@@\n-old\n+new\n*** End Patch'
+
+function patchExec(input: string = PATCH_TEXT, cwd?: string): ExecLike {
+  return {
+    name: 'apply_patch',
+    arguments: { input },
+    ...(cwd !== undefined ? { agent: { session: { header: { cwd } } } } : {}),
+  }
+}
+
+function patchFail(code: string): ResultLike {
+  return { isError: true, error: { message: `patch rejected: ${code}`, info: { code } } }
+}
+
+function patchOk(): ResultLike {
+  return { isError: false, value: { applied: true } }
+}
+
 async function setup(mode: 'off' | 'warn' | 'block' = 'warn', extra: LedgerPolicyConfig = {}) {
   const dir = tempDir()
   const store = new JsonlLedgerStore({ dir })
@@ -74,7 +92,7 @@ describe('warn mode (default)', () => {
     assert.ok(text.includes('No precondition evidence was recorded'))
     assert.ok(!text.includes('Ledger totals'))
     assert.ok(!text.includes('evidence is unchanged'))
-    assert.equal(contexts[0]?.source.kind, 'plugin')
+    assert.equal(contexts[0]?.source.kind, 'plugin:negative-ledger')
     assert.equal(contexts[0]?.source.plugin, 'negative-ledger')
     assert.deepEqual(await fixture.store.summarize(), {
       factsHit: 1,
@@ -475,5 +493,84 @@ describe('config validation', () => {
     assert.throws(() => createLedgerPolicy(store, { commandRetryAfterMs: 0 }), /commandRetryAfterMs/)
     assert.throws(() => createLedgerPolicy(store, { leaseTtlMs: 0 }), /leaseTtlMs/)
     rmSync(dir, { recursive: true, force: true })
+  })
+})
+
+describe('apply_patch whole-patch recording', () => {
+  it('records a failed patch whole: patch text is the fingerprint, error code is the outcome', async () => {
+    const fixture = await setup()
+    assert.deepEqual(await fixture.policy.postExecute(patchExec(PATCH_TEXT, '/ws'), patchFail('FS_PATCH_MISMATCH')), [])
+    const entries = await fixture.store.queryFacts()
+    assert.equal(entries.length, 1)
+    const fact = entries[0]?.fact
+    assert.equal(fact?.kind, 'command_failed')
+    assert.deepEqual(fact?.fingerprint, { kind: 'command_failed', tool: 'apply_patch', commandLine: PATCH_TEXT, cwd: '/ws' })
+    assert.equal(fact?.claim, 'patch failed: FS_PATCH_MISMATCH (apply_patch)')
+    assert.deepEqual(fact?.evidence, [{ role: 'outcome', kind: 'error-code', code: 'FS_PATCH_MISMATCH' }])
+    assert.equal(fact?.retryCondition?.type, 'after')
+    cleanup(fixture)
+  })
+
+  it('records every routed patch code, one fact per distinct patch text', async () => {
+    const fixture = await setup()
+    for (const code of ['FS_PATCH_MISMATCH', 'FS_SAME_TARGET', 'FS_ALREADY_EXISTS']) {
+      await fixture.policy.postExecute(patchExec(`${PATCH_TEXT}\n<!-- ${code} -->`), patchFail(code))
+    }
+    const entries = await fixture.store.queryFacts()
+    assert.equal(entries.length, 3)
+    const codes = entries.map(entry => (entry.fact.evidence[0] as { code?: string }).code).sort()
+    assert.deepEqual(codes, ['FS_ALREADY_EXISTS', 'FS_PATCH_MISMATCH', 'FS_SAME_TARGET'])
+    cleanup(fixture)
+  })
+
+  it('warns on the identical repeat with honest counters', async () => {
+    const fixture = await setup()
+    const exec = patchExec()
+    assert.deepEqual(await fixture.policy.postExecute(exec, patchFail('FS_PATCH_MISMATCH')), [])
+    const contexts = await fixture.policy.postExecute(exec, patchFail('FS_PATCH_MISMATCH'))
+    assert.equal(contexts.length, 1)
+    const text = contexts[0]?.content[0]?.text ?? ''
+    assert.ok(text.includes('patch failed: FS_PATCH_MISMATCH (apply_patch)'))
+    assert.ok(text.includes('Retry cooldown until'))
+    const fact = (await fixture.store.queryFacts())[0]?.fact
+    assert.deepEqual(fact?.savings, { duplicateFailuresObserved: 1, warningsEmitted: 1, callsDenied: 0 })
+    cleanup(fixture)
+  })
+
+  it('denies the identical patch in block mode', async () => {
+    const fixture = await setup('block')
+    const exec = patchExec()
+    await fixture.policy.postExecute(exec, patchFail('FS_SAME_TARGET'))
+    const outcome = await fixture.policy.preExecute(exec)
+    assert.equal(outcome?.kind, 'deny')
+    cleanup(fixture)
+  })
+
+  it('resolves the fact when the same patch later succeeds', async () => {
+    const fixture = await setup()
+    const exec = patchExec()
+    await fixture.policy.postExecute(exec, patchFail('FS_ALREADY_EXISTS'))
+    assert.equal((await fixture.store.queryFacts())[0]?.fact.status, 'active')
+    await fixture.policy.postExecute(exec, patchOk())
+    assert.equal((await fixture.store.queryFacts())[0]?.fact.status, 'resolved')
+    cleanup(fixture)
+  })
+
+  it('ignores unrouted codes, code-less errors, successes, and malformed arguments', async () => {
+    const fixture = await setup()
+    await fixture.policy.postExecute(patchExec(), patchFail('FS_NOT_FOUND'))
+    await fixture.policy.postExecute(patchExec(), { isError: true, error: { message: 'boom' } })
+    await fixture.policy.postExecute(patchExec(), patchOk())
+    await fixture.policy.postExecute(patchExec(''), patchFail('FS_PATCH_MISMATCH'))
+    await fixture.policy.postExecute({ name: 'apply_patch', arguments: {} }, patchFail('FS_PATCH_MISMATCH'))
+    assert.equal((await fixture.store.queryFacts()).length, 0)
+    cleanup(fixture)
+  })
+
+  it('records nothing when patchTools is emptied by config', async () => {
+    const fixture = await setup('warn', { patchTools: [] })
+    await fixture.policy.postExecute(patchExec(), patchFail('FS_PATCH_MISMATCH'))
+    assert.equal((await fixture.store.queryFacts()).length, 0)
+    cleanup(fixture)
   })
 })

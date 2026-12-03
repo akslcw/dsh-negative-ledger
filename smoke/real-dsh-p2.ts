@@ -18,6 +18,7 @@ const { default: LocalFileSystem } = await host('fs-local')
 const ToolFs = await host('tool-fs')
 const { ToolCallId, createUserMessage, LlmAdapter } = await host('llm')
 const { SessionId, snapshotSessionEvent } = await host('session')
+const { default: WorkingDirectoryService } = await host('working-directory')
 // --- scripted adapter (mirrors the agent-loop test mock) --------------------
 
 function textResponse(text: string): StreamChunk[] {
@@ -88,11 +89,12 @@ const adapter = new ScriptedAdapter([
 
 const ctx = new Context()
 try {
-  for (const name of ['llm', 'session', 'session-log-deepseek', 'system-prompt', 'tools', 'agent', 'session-projection', 'agent-loop']) {
+  for (const name of ['llm', 'session', 'session-log-deepseek', 'system-prompt', 'tools', 'tool-executor-native', 'agent', 'session-projection', 'agent-loop']) {
     const mod = await host(name)
     await ctx.plugin(mod.default ?? mod, name === 'agent-loop' ? { agents: [] } : {})
   }
   await ctx.plugin(LocalFileSystem, { cwd: workspace })
+  await ctx.plugin(WorkingDirectoryService, { defaultDirectory: workspace })
   await ctx.plugin(ToolFs)
   // Capture every context the plugin hands to the harness. DSH persists each
   // one verbatim as a `user/message` event and re-validates it on restore, so
@@ -202,10 +204,11 @@ let initialFact: any
 let stepError: unknown
 const started = Date.now()
 try {
-  for (const name of ['llm', 'session', 'session-log-deepseek', 'system-prompt', 'tools', 'agent', 'session-projection', 'agent-loop', 'subprocess-local', 'shell-env', 'bash-local', 'fs-local', 'tool-fs', 'tool-bash']) {
+  for (const name of ['llm', 'session', 'session-log-deepseek', 'system-prompt', 'tools', 'tool-executor-native', 'agent', 'session-projection', 'agent-loop', 'subprocess-local', 'shell-env', 'bash-local', 'fs-local', 'tool-fs', 'tool-bash']) {
     const mod = await host(name)
     await p2ctx.plugin(mod.default ?? mod, name === 'agent-loop' ? { agents: [] } : ['fs-local', 'bash-local'].includes(name) ? { cwd: p2root } : {})
   }
+  await p2ctx.plugin(WorkingDirectoryService, { defaultDirectory: p2root })
   p2ctx.on('fs/observed', (target, observation) => observations.push({ target, observation }))
   p2ctx.on('tools/post-execute', async (exec, result, next) => {
     settlements.push({ name: exec.name, result })

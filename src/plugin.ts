@@ -8,6 +8,14 @@
  *   `tools/post-execute`.
  * - Non-zero bash/pwsh exits arrive as successful results with
  *   `value.exitCode`; missing-file reads fail with `FS_NOT_FOUND`.
+ * - A failed `apply_patch` arrives as an error result carrying a patch
+ *   error code (`FS_PATCH_MISMATCH` / `FS_SAME_TARGET` / `FS_ALREADY_EXISTS`);
+ *   the call is recorded whole as one `command_failed` fact — the patch
+ *   text is the fingerprint, never parsed into per-file facts.
+ * - `fs/observed` fires on reads and mutations alike; the host does not
+ *   gate writes on prior observation (no `FS_NOT_OBSERVED` rejections by
+ *   default), so a `file_missing` fact can be invalidated by a write that
+ *   no read preceded.
  *
  * M3 semantics:
  * - `commitAttemptDecision` is the only decision entry; `allow` and
@@ -84,7 +92,10 @@ export interface ContextMessage {
   readonly role: 'user'
   readonly content: Array<{ readonly type: 'text'; readonly text: string }>
   readonly source: {
-    readonly kind: 'plugin'
+    // DSH 0.2's v4 session format retires the bare `plugin` wrapper and
+    // requires a producer-owned kind; the legacy form migrates to
+    // `plugin:<name>`, so new advisories must carry that directly.
+    readonly kind: 'plugin:negative-ledger'
     readonly plugin: 'negative-ledger'
     readonly form: 'notice'
     readonly summary: string
@@ -121,6 +132,12 @@ export interface LedgerPolicyConfig {
   commandTools?: string[]
   /** Tracked tools whose `FS_NOT_FOUND` failures are recorded as `file_missing`. Default `['read']`. */
   readTools?: string[]
+  /**
+   * Tracked tools whose routed patch failures are recorded whole as one
+   * `command_failed` fact per call (the patch text is the fingerprint; it
+   * is never parsed into per-file facts). Default `['apply_patch']`.
+   */
+  patchTools?: string[]
   /**
    * Retry TTL applied to auto-recorded command facts (default 300000 ms).
    * After it elapses the `after` condition yields `allow`, so `block` mode
@@ -270,6 +287,9 @@ interface LeaseGrant {
   staleAtGrant: boolean
 }
 
+/** Routed error codes that prove an `apply_patch` call failed as a patch. */
+const PATCH_ERROR_CODES: ReadonlySet<string> = new Set(['FS_PATCH_MISMATCH', 'FS_SAME_TARGET', 'FS_ALREADY_EXISTS'])
+
 export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfig = {}): PolicyCallbacks {
   const mode = config.mode ?? 'warn'
   if (mode !== 'off' && mode !== 'warn' && mode !== 'block') {
@@ -298,6 +318,7 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
   const commandDependencyIndex = parseCommandDependencies(config.commandDependencies)
   const commandTools = new Set(config.commandTools ?? ['bash', 'pwsh'])
   const readTools = new Set(config.readTools ?? ['read'])
+  const patchTools = new Set(config.patchTools ?? ['apply_patch'])
   /** Latest `fs/observed` value per observation key, with its receipt time (freshness). */
   const observed = new Map<string, { observation: FsObservationLike; at: number }>()
   /** Model-supplied path → backend displayPath, from the actor correlation. */
@@ -349,7 +370,7 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
   }
 
   function tracked(name: string): boolean {
-    return commandTools.has(name) || readTools.has(name)
+    return commandTools.has(name) || readTools.has(name) || patchTools.has(name)
   }
 
   /**
@@ -534,6 +555,17 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
         preconditionNow: currentPreconditions(),
       }
     }
+    if (patchTools.has(exec.name)) {
+      if (typeof args.input !== 'string' || args.input === '') return undefined
+      return {
+        kind: 'command_failed',
+        scope: execCwd(exec),
+        fingerprintJson: JSON.stringify({ kind: 'command_failed', tool: exec.name, commandLine: args.input }),
+        // Patch facts carry no declared dependencies; like command facts
+        // they compare against fresh observations only.
+        preconditionNow: currentPreconditions(commandEvidenceMaxAgeMs),
+      }
+    }
     return undefined
   }
 
@@ -596,6 +628,20 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
         ],
       }
     }
+    if (patchTools.has(exec.name)) {
+      if (typeof args.input !== 'string' || args.input === '') return undefined
+      if (!result.isError) return undefined
+      const code = result.error?.info?.code
+      if (code === undefined || !PATCH_ERROR_CODES.has(code)) return undefined
+      return {
+        kind: 'command_failed',
+        scope: execCwd(exec),
+        fingerprint: JSON.stringify({ kind: 'command_failed', tool: exec.name, commandLine: args.input }),
+        claim: `patch failed: ${code} (${exec.name})`,
+        evidence: [{ role: 'outcome', kind: 'error-code', code }],
+        retryCondition: { type: 'after', at: new Date(Date.now() + commandRetryAfterMs).toISOString() },
+      }
+    }
     return undefined
   }
 
@@ -606,7 +652,7 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
       const value = (result.value ?? null) as Record<string, unknown> | null
       return typeof value?.exitCode === 'number' && value.exitCode === 0
     }
-    return readTools.has(exec.name)
+    return readTools.has(exec.name) || patchTools.has(exec.name)
   }
 
   function verdictFor(fact: NegativeFact, preconditionNow: PreconditionEvidence[]): QueryVerdict {
@@ -653,7 +699,7 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
       id: randomUUID(),
       role: 'user',
       content: [{ type: 'text', text }],
-      source: { kind: 'plugin', plugin: 'negative-ledger', form: 'notice', summary },
+      source: { kind: 'plugin:negative-ledger', plugin: 'negative-ledger', form: 'notice', summary },
     }
   }
 

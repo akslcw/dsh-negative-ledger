@@ -94,6 +94,7 @@ node src/cli.ts [--dir <path>] [--backend sqlite|jsonl] <list | show <id> | stal
     commandRetryAfterMs: 300000   # 自动记录的命令事实的重试 TTL
     commandTools: [bash, pwsh]   # 记录为 command_failed
     readTools: [read]            # 记录为 file_missing
+    patchTools: [apply_patch]   # 整体记录为 command_failed
 ```
 
 - 存储连接与后台失效队列由插件 fiber 持有：卸载时先 drain 队列再关闭存储（HMR 安全）。
@@ -102,7 +103,7 @@ node src/cli.ts [--dir <path>] [--backend sqlite|jsonl] <list | show <id> | stal
 - `block`：在 `tools/pre-execute` 派发前 deny。被 deny 的调用仍会流经 post-execute，插件以自己的 deny 前缀识别并跳过，同一次尝试绝不双计。
 - 自动记录的命令事实带短 `after` TTL（`commandRetryAfterMs`，默认 5 分钟）：block 模式到期自动放行，不会因瞬时故障永久锁死命令。`never`/`manual` 只留给显式、可信来源记录的事实。
 - `off`：完全关闭记录与拦截。
-- `fs/observed` 事件（`present`+version 或 `absent`）与 `file-state` 前提见证一一映射；通过 actor 关联发出观察的 exec，模型传入路径（按 session cwd 作用域化）与解析后的 displayPath 双键见证同一事实；每次观察变化即驱动失效，全程无需自己哈希文件。
+- `fs/observed` 事件（`present`+version 或 `absent`）与 `file-state` 前提见证一一映射；通过 actor 关联发出观察的 exec，模型传入路径（按 session cwd 作用域化）与解析后的 displayPath 双键见证同一事实；每次观察变化即驱动失效，全程无需自己哈希文件。观察在读（命中与未命中）与写类操作（write/edit/apply_patch）时都会发出；宿主不要求文件先被观察才能写（没有先读后写的门），因此 `file_missing` 事实也会被首次写入自身发出的观察所释放。
 - 成功结果经结算或无 lease 转换达成 resolved——重试成功后提醒撤销。
 - 账本跨代理共享（子代理不重复父代理的失败）；计数在 sqlite 后端为事务列，在 jsonl 后端为追加式 hit 行。
 

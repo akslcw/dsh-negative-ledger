@@ -95,6 +95,7 @@ Override the row by `id` in a later layer (your profile's `cordis.patch.yml`) â€
     commandRetryAfterMs: 300000   # TTL on auto-recorded command facts
     commandTools: [bash, pwsh]   # recorded as command_failed
     readTools: [read]            # recorded as file_missing
+    patchTools: [apply_patch]   # recorded whole as command_failed
 ```
 
 - The store connection and the background invalidation queue are owned by the plugin fiber: disposal drains the queue and closes the store (HMR-safe).
@@ -103,7 +104,7 @@ Override the row by `id` in a later layer (your profile's `cordis.patch.yml`) â€
 - `block`: denies at `tools/pre-execute` before dispatch. Denied calls still flow through post-execute and are recognized by the plugin's own denial prefix, so one attempt is never double-counted.
 - Auto-recorded command facts carry a short `after` TTL (`commandRetryAfterMs`, default 5 minutes): `block` mode releases them automatically instead of locking a command forever on transient failures. `never`/`manual` are reserved for facts an explicit, trusted author recorded.
 - `off`: disables recording and interception entirely.
-- `fs/observed` events (`present` with version, or `absent`) map one-to-one onto `file-state` precondition witnesses; the emitting execution is correlated so a model-supplied path (scoped by the session cwd) and the backend's resolved `displayPath` witness the same fact; every observation change drives invalidation, so file hashing is never needed.
+- `fs/observed` events (`present` with version, or `absent`) map one-to-one onto `file-state` precondition witnesses; the emitting execution is correlated so a model-supplied path (scoped by the session cwd) and the backend's resolved `displayPath` witness the same fact; every observation change drives invalidation, so file hashing is never needed. Observations are emitted on reads (hit and miss) and on mutations (write/edit/apply_patch) alike; the host does not require a file to be observed before it is written (no read-before-write gate), so a `file_missing` fact is also released by the observation a first write itself emits.
 - Successful tool results resolve the fact through settlement or a lease-free transition â€” the reminder is withdrawn after a working retry.
 - The ledger is shared across agents (subagents do not repeat the parent's failures); counters are transactional columns (sqlite) or append-only hit lines (jsonl).
 

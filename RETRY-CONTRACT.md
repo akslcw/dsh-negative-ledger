@@ -50,6 +50,12 @@ must have observed every declared file before dispatch. `commandEvidenceMaxAgeMs
 observations. This is a freshness bound, not an atomic snapshot of the filesystem
 and command execution. Changes not observed by the harness remain unknown.
 
+Observation is not enforcement: the host emits `fs/observed` for reads and
+mutations alike and does not reject a write or edit of a file that was never
+observed (no `FS_NOT_OBSERVED` gate is in force by default). A `file_missing`
+fact therefore ends when any later observation reports the file present —
+including the observation a first write itself emits, with no preceding read.
+
 At pre-execution the policy freezes a complete, fresh set of dependency states.
 On failure it records that snapshot alongside the outcome and TTL. A missing,
 expired, or absent pre-execution snapshot falls back to outcome + TTL; it never

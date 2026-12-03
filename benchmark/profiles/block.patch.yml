@@ -1,6 +1,14 @@
 # Block group: official reminder off; Negative Ledger block over sqlite.
 # __PLUGIN_PATH__ and __LEDGER_DIR__ are replaced per run by benchmark/run.ts
 # (the plugin specifier becomes a file:// URL, the ledger dir an absolute path).
+# Model pin: DSH 0.2.x's headless default is `deepseek-flash`; the protocol's
+# model id is `deepseek-v4-flash` (still accepted by the official API), pinned
+# here identically for all three groups so the batch has one model.
+- id: agent-default-model
+  config:
+    provider: deepseek-official
+    model: deepseek-v4-flash
+
 - id: repeat-tool-reminder
   disabled: true
 
