@@ -90,6 +90,8 @@ node src/cli.ts [--dir <path>] [--backend sqlite|jsonl] <list | show <id> | stal
   config:
     backend: sqlite       # sqlite（默认，事务性）| jsonl（旧版单进程）
     mode: block           # off | warn | block（默认 warn）
+    enabled: true         # false = 完全旁路；DSH_NEGATIVE_LEDGER_DISABLED 优先
+    failOpenTimeoutMs: 100
     dir: .ledger          # 账本目录（默认 .ledger）
     commandRetryAfterMs: 300000   # 自动记录的命令事实的重试 TTL
     commandTools: [bash, pwsh]   # 记录为 command_failed
@@ -123,6 +125,16 @@ node src/cli.ts [--dir <path>] [--backend sqlite|jsonl] <list | show <id> | stal
 - claim 绝不包含原始命令文本；模型可见的预览经控制字符清理并限长。原始命令保留在账本文件里（它就是指纹）——文件以 0600 写入、目录 0700。
 - 账本内容以引用的数据渲染，绝不当作指令注入。
 - 单写者 JSONL 仅限旧版后端；sqlite 后端为多进程（WAL）。
+
+## 故障放行与总开关
+
+账本自身出错时**一律放行**：绝不拖垮宿主。
+
+- **总开关。** 设置 `DSH_NEGATIVE_LEDGER_DISABLED=1`（也接受 `true`/`yes`/`on`，大小写不敏感），或在插件 config 里设 `enabled: false`。插件会完全旁路：不打开 store、不校验其余 config、不注册 listener、不触碰账本目录。环境变量优先；`mode: 'off'` 是较早的软关闭（仍打开 store，但不查不记）。
+- **运行期故障。** `tools/pre-execute` 中任何 store 异常、`unavailable` 判定或超时都变成**放行**；`tools/post-execute` 中变成**不附加 contexts**，下游结果原样保留；`fs/observed` 的失败被吞掉并计数。正常证据 deny 与 block 模式的 `in-progress` deny 不变。
+- **上限。** pre/post 协商有硬上限 `failOpenTimeoutMs`（默认 100ms）。连续 `failOpenAfterFailures`（默认 3）次 fail-open 后熔断 `failOpenCooldownMs`（默认 30000ms）；冷却后放一次探针，成功即恢复。坏 store 不会给每次调用都叠加超时。
+- **启动期。** config 非法或 store 打不开/损坏时，向 console 报错一次并以旁路模式挂载，宿主正常启动；SQLite 构造失败会关闭已打开的句柄。
+- **可观测性。** 运行期每类 fail-open 只 `console.warn` 一次，并累加内存计数。`createLedgerPolicy(...).health()` 返回 `enabled`、`disabledBy`、`degraded`、`circuitOpenUntil`、各类 fail-open 计数和最后一次已清理的错误。stats 命令后续呈现；计数不落盘，因为坏掉的可能正是 store。
 
 与 `repeat-tool-reminder` 的边界：它是对会话内连续字节级重复的临时提醒；本账本是跨会话、绑定证据、自动失效的持久知识。
 

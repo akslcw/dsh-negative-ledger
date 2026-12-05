@@ -27,7 +27,8 @@
  * - A non-holder can never `markResolved`/`recordFact` a leased fact — the
  *   store rejects it and the policy treats the rejection as observation.
  * - Revision conflicts re-read and re-decide (bounded); `unavailable` means
- *   warn-mode proceeds, block-mode denies fail-closed.
+ *   warn-mode and block-mode both proceed (fail-open); normal evidence deny is
+ *   unchanged.
  *
  * P2 command dependencies (declared, never inferred):
  * - A `commandDependencies` rule matches an invocation only when the tool, the
@@ -215,7 +216,41 @@ export interface LedgerPolicyConfig {
   leaseTtlMs?: number
   /** Total budget for busy/conflict retries on decisions (default 2000 ms). */
   storeBusyDeadlineMs?: number
+  /**
+   * Hard kill switch. `false` mounts the plugin in complete bypass: no store is
+   * opened, no config beyond this flag is validated, and no listeners are
+   * registered. Default `true`; `DSH_NEGATIVE_LEDGER_DISABLED` wins over this.
+   */
+  enabled?: boolean
+  /** Hard upper bound for a host pre/post negotiation (default 100 ms). */
+  failOpenTimeoutMs?: number
+  /** Consecutive fail-open events before the circuit opens (default 3). */
+  failOpenAfterFailures?: number
+  /** Circuit-open cooldown in ms (default 30000). */
+  failOpenCooldownMs?: number
 }
+
+export type FailOpenCategory = 'pre' | 'post' | 'observe' | 'timeout' | 'unavailable' | 'startup'
+
+/** In-memory fail-open/degradation state; never persisted (the store may be broken). */
+export interface FailOpenHealth {
+  enabled: boolean
+  disabledBy?: 'env' | 'config' | 'startup' | 'config-error'
+  degraded: boolean
+  consecutiveFailures: number
+  circuitOpenUntil?: string
+  failOpen: {
+    pre: number
+    post: number
+    observe: number
+    timeout: number
+    unavailable: number
+    startup: number
+  }
+  lastError?: { at: string; category: FailOpenCategory; message: string }
+}
+
+type PolicyCore = Omit<PolicyCallbacks, 'health'>
 
 export interface PolicyCallbacks {
   /** Feed one `fs/observed` event in; drives precondition witnessing and invalidation. */
@@ -226,6 +261,8 @@ export interface PolicyCallbacks {
   postExecute(exec: ExecLike, result: ResultLike): Promise<ContextMessage[]>
   /** Await every queued background operation (invalidation passes); safe to call on shutdown. */
   drain(): Promise<void>
+  /** Snapshot of in-memory fail-open/degradation state for operators and tests. */
+  health(): FailOpenHealth
 }
 
 /** Strip control characters that could break message structure or hide content. */
@@ -529,6 +566,14 @@ function assertStringArray(value: unknown, label: string): asserts value is stri
   }
 }
 
+/** Tool lists may be empty (that tool class is disabled); entries must be names. */
+function assertToolList(value: unknown, label: string): asserts value is string[] {
+  if (value === undefined) return
+  if (!Array.isArray(value) || value.some(entry => typeof entry !== 'string' || entry === '')) {
+    throw new Error(`negative-ledger: ${label} must be an array of non-empty strings`)
+  }
+}
+
 function validateCommandRecordingRule(value: unknown, index: number): asserts value is CommandRecordingRule {
   const rule = asRecord(value)
   const label = `commandRecording.rules[${index}]`
@@ -570,7 +615,8 @@ function parseCommandRecording(policy: CommandRecordingPolicy | undefined): Reso
   return { defaultAction, rules: rules as CommandRecordingRule[] }
 }
 
-export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfig = {}): PolicyCallbacks {
+/** Validate every policy knob before a store is opened. Throws on invalid config. */
+export function validateLedgerPolicyConfig(config: LedgerPolicyConfig): void {
   const mode = config.mode ?? 'warn'
   if (mode !== 'off' && mode !== 'warn' && mode !== 'block') {
     throw new Error(`negative-ledger: invalid mode "${mode}" — expected off, warn, or block`)
@@ -595,6 +641,45 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
   if (!Number.isInteger(commandEvidenceMaxAgeMs) || commandEvidenceMaxAgeMs < 1) {
     throw new Error(`negative-ledger: invalid commandEvidenceMaxAgeMs ${commandEvidenceMaxAgeMs} — must be an integer >= 1`)
   }
+  if (config.enabled !== undefined && typeof config.enabled !== 'boolean') {
+    throw new Error('negative-ledger: enabled must be a boolean')
+  }
+  const failOpenTimeoutMs = config.failOpenTimeoutMs ?? 100
+  if (!Number.isInteger(failOpenTimeoutMs) || failOpenTimeoutMs < 1) {
+    throw new Error(`negative-ledger: invalid failOpenTimeoutMs ${failOpenTimeoutMs} — must be an integer >= 1`)
+  }
+  const failOpenAfterFailures = config.failOpenAfterFailures ?? 3
+  if (!Number.isInteger(failOpenAfterFailures) || failOpenAfterFailures < 1) {
+    throw new Error(`negative-ledger: invalid failOpenAfterFailures ${failOpenAfterFailures} — must be an integer >= 1`)
+  }
+  const failOpenCooldownMs = config.failOpenCooldownMs ?? 30_000
+  if (!Number.isInteger(failOpenCooldownMs) || failOpenCooldownMs < 0) {
+    throw new Error(`negative-ledger: invalid failOpenCooldownMs ${failOpenCooldownMs} — must be an integer >= 0`)
+  }
+  assertToolList(config.commandTools, 'commandTools')
+  assertToolList(config.readTools, 'readTools')
+  assertToolList(config.patchTools, 'patchTools')
+  parseCommandDependencies(config.commandDependencies)
+  parseCommandRecording(config.commandRecording)
+}
+
+function envKillSwitchActive(): boolean {
+  const raw = process.env.DSH_NEGATIVE_LEDGER_DISABLED
+  if (raw === undefined) return false
+  return ['1', 'true', 'yes', 'on'].includes(raw.trim().toLowerCase())
+}
+
+function createRawPolicy(
+  store: LedgerStore,
+  config: LedgerPolicyConfig,
+  onFailOpen: (category: FailOpenCategory, detail?: unknown) => void,
+): PolicyCore {
+  const mode = config.mode ?? 'warn'
+  const commandRetryAfterMs = config.commandRetryAfterMs ?? 300_000
+  const warningRepeatAfterMs = config.warningRepeatAfterMs ?? 60_000
+  const leaseTtlMs = config.leaseTtlMs ?? 60_000
+  const busyDeadlineMs = config.storeBusyDeadlineMs ?? 2000
+  const commandEvidenceMaxAgeMs = config.commandEvidenceMaxAgeMs ?? 60_000
   const commandDependencyIndex = parseCommandDependencies(config.commandDependencies)
   const commandRecording = parseCommandRecording(config.commandRecording)
   const commandTools = new Set(config.commandTools ?? ['bash', 'pwsh'])
@@ -1329,7 +1414,8 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
         meta: opMeta(exec),
       }))
       if (result.kind !== 'applied') {
-        return { kind: 'deny', reason: 'blocked by negative-ledger: store unavailable (fail-closed)' }
+        onFailOpen('unavailable', 'store unavailable while committing a deny')
+        return undefined
       }
       return { kind: 'deny', reason: denyReason(entry.fact, attempt.preconditionNow) }
     }
@@ -1386,9 +1472,7 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
       }
       return undefined
     }
-    if (mode === 'block') {
-      return { kind: 'deny', reason: 'blocked by negative-ledger: store unavailable (fail-closed)' }
-    }
+    onFailOpen('unavailable', result.kind === 'unavailable' ? result.reason : 'store unavailable during verification')
     return undefined
   }
 
@@ -1596,7 +1680,8 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
           meta: opMeta(exec),
         }))
         if (result.kind !== 'applied') {
-          return { kind: 'deny', reason: 'blocked by negative-ledger: store unavailable (fail-closed)' }
+          onFailOpen('unavailable', 'store unavailable while committing a patch deny')
+          return undefined
         }
         const also = blocking.slice(1)
         const shown = also.slice(0, 3).map(finding => `also: ${finding.fact.claim}`)
@@ -1656,9 +1741,10 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
         inProgressNotes.set(key, { owner: result.owner, expiresAt: result.expiresAt })
         continue
       }
+      onFailOpen('unavailable', 'store unavailable while leasing a patch retry')
       if (mode === 'block') {
         await releasePatchLeases(grants, exec)
-        return { kind: 'deny', reason: 'blocked by negative-ledger: store unavailable (fail-closed)' }
+        return undefined
       }
     }
     if (grants.length > 0) patchLeases.set(key, grants)
@@ -2021,6 +2107,7 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
             meta: opMeta(exec),
           }))
           applied = decision.kind === 'applied'
+          if (!applied) onFailOpen('unavailable', 'store unavailable while recording a warning')
           if (applied && emitWarning) warningFact = entry.fact
         } finally {
           if (!applied && emitWarning && bucket.get(entry.fact.id) === stamp) {
@@ -2051,6 +2138,163 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
     async drain() {
       return pending
     },
+  }
+}
+
+/** Snapshot a mutable health state without leaking the internal warned set. */
+function healthSnapshot(health: FailOpenHealth): FailOpenHealth {
+  const snapshot: FailOpenHealth = {
+    enabled: health.enabled,
+    degraded: health.degraded,
+    consecutiveFailures: health.consecutiveFailures,
+    failOpen: { ...health.failOpen },
+  }
+  if (health.disabledBy !== undefined) snapshot.disabledBy = health.disabledBy
+  if (health.circuitOpenUntil !== undefined) snapshot.circuitOpenUntil = health.circuitOpenUntil
+  if (health.lastError !== undefined) snapshot.lastError = { ...health.lastError }
+  return snapshot
+}
+
+function createBypassPolicy(
+  disabledBy: NonNullable<FailOpenHealth['disabledBy']>,
+  lastError?: { at: string; category: FailOpenCategory; message: string },
+): PolicyCallbacks {
+  const failOpen = { pre: 0, post: 0, observe: 0, timeout: 0, unavailable: 0, startup: 0 }
+  if (disabledBy === 'startup' || disabledBy === 'config-error') failOpen.startup = 1
+  const health: FailOpenHealth = {
+    enabled: false,
+    disabledBy,
+    degraded: disabledBy === 'startup' || disabledBy === 'config-error',
+    consecutiveFailures: 0,
+    failOpen,
+  }
+  if (lastError !== undefined) health.lastError = lastError
+  return {
+    async preExecute() { return undefined },
+    async postExecute() { return [] },
+    async observeFs() {},
+    async drain() {},
+    health: () => healthSnapshot(health),
+  }
+}
+
+/**
+ * Mount the raw policy behind a fault boundary.
+ *
+ * - A hard timeout bounds every pre/post negotiation.
+ * - Any internal exception becomes allow (pre) / no contexts (post).
+ * - Consecutive fail-open events open a short circuit so a broken store cannot
+ *   add its timeout to every call; a successful probe closes it.
+ * - `enabled:false` and the env kill switch return a no-op policy before any
+ *   store call; `apply` additionally avoids constructing the store.
+ */
+export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfig = {}): PolicyCallbacks {
+  if (envKillSwitchActive()) return createBypassPolicy('env')
+  if (config.enabled === false) return createBypassPolicy('config')
+  validateLedgerPolicyConfig(config)
+
+  const timeoutMs = config.failOpenTimeoutMs ?? 100
+  const afterFailures = config.failOpenAfterFailures ?? 3
+  const cooldownMs = config.failOpenCooldownMs ?? 30_000
+  const health: FailOpenHealth = {
+    enabled: true,
+    degraded: false,
+    consecutiveFailures: 0,
+    failOpen: { pre: 0, post: 0, observe: 0, timeout: 0, unavailable: 0, startup: 0 },
+  }
+  const warned = new Set<string>()
+
+  const warnOnce = (key: string, text: string): void => {
+    if (warned.has(key)) return
+    warned.add(key)
+    console.warn(`[negative-ledger] ${text}`)
+  }
+
+  const circuitOpen = (): boolean => {
+    if (health.circuitOpenUntil === undefined) return false
+    const until = Date.parse(health.circuitOpenUntil)
+    if (Number.isNaN(until) || Date.now() >= until) {
+      delete health.circuitOpenUntil
+      return false
+    }
+    return true
+  }
+
+  const reset = (): void => {
+    health.consecutiveFailures = 0
+    health.degraded = false
+    delete health.circuitOpenUntil
+  }
+
+  const note = (category: FailOpenCategory, detail?: unknown): void => {
+    health.failOpen[category] += 1
+    health.consecutiveFailures += 1
+    const raw = detail instanceof Error
+      ? detail.message
+      : typeof detail === 'string'
+        ? detail
+        : detail === undefined
+          ? category
+          : String(detail)
+    const message = sanitize(raw).slice(0, 240)
+    health.lastError = { at: nowIso(), category, message }
+    warnOnce(category, `fail-open (${category}): ${message}`)
+    if (health.consecutiveFailures >= afterFailures && !circuitOpen()) {
+      health.circuitOpenUntil = new Date(Date.now() + cooldownMs).toISOString()
+      health.degraded = true
+      warnOnce('circuit', `circuit open after ${health.consecutiveFailures} consecutive fail-open events`)
+    }
+  }
+
+  const raw = createRawPolicy(store, config, note)
+  const TIMEOUT = Symbol('negative-ledger-timeout')
+
+  async function guarded<T>(category: 'pre' | 'post', task: () => Promise<T>, fallback: T): Promise<T> {
+    if (!health.enabled || circuitOpen()) return fallback
+    const before = health.consecutiveFailures
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<typeof TIMEOUT>(resolve => {
+      timer = setTimeout(() => resolve(TIMEOUT), timeoutMs)
+    })
+    try {
+      const work = Promise.resolve().then(task)
+      const result = await Promise.race([work, timeout])
+      if (result === TIMEOUT) {
+        note('timeout', `pre/post exceeded ${timeoutMs}ms`)
+        void work.catch(() => {})
+        return fallback
+      }
+      if (health.consecutiveFailures === before) reset()
+      return result
+    } catch (error) {
+      note(category, error)
+      return fallback
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
+
+  return {
+    preExecute: exec => guarded('pre', () => raw.preExecute(exec), undefined),
+    postExecute: (exec, result) => guarded('post', () => raw.postExecute(exec, result), []),
+    async observeFs(target, observation, actor) {
+      if (!health.enabled || circuitOpen()) return
+      const before = health.consecutiveFailures
+      try {
+        await raw.observeFs(target, observation, actor)
+        if (health.consecutiveFailures === before) reset()
+      } catch (error) {
+        note('observe', error)
+      }
+    },
+    async drain() {
+      try {
+        await raw.drain()
+      } catch (error) {
+        note('observe', error)
+      }
+    },
+    health: () => healthSnapshot(health),
   }
 }
 
@@ -2110,12 +2354,64 @@ export interface Config extends LedgerPolicyConfig {
  * scoped fiber: the context effect drains the background invalidation queue
  * and closes the store on disposal (HMR-safe, no leaked handles).
  */
-export function apply(ctx: DshContextLike, config: Config = {}): void {
+function validatePluginConfig(config: Config): void {
+  if (config.backend !== undefined && config.backend !== 'sqlite' && config.backend !== 'jsonl') {
+    throw new Error(`negative-ledger: invalid backend "${String(config.backend)}" — expected sqlite or jsonl`)
+  }
+  if (config.dir !== undefined && (typeof config.dir !== 'string' || config.dir === '')) {
+    throw new Error('negative-ledger: dir must be a non-empty string')
+  }
+  validateLedgerPolicyConfig(config)
+}
+
+function startupLogError(message: string): void {
+  console.error(`[negative-ledger] ${sanitize(message).slice(0, 240)}`)
+}
+
+/**
+ * Mount the plugin without ever throwing at the host.
+ *
+ * Kill switch / invalid config / unopenable store all mount a no-op policy
+ * instead of failing plugin startup. Runtime store errors are handled by the
+ * policy's fault boundary; the listener catches here are a second backstop so
+ * a bug in that boundary still cannot turn a tool call into a host failure.
+ */
+export function apply(ctx: DshContextLike, config: Config = {}): PolicyCallbacks | undefined {
+  const disabledBy = envKillSwitchActive() ? 'env' as const : config.enabled === false ? 'config' as const : undefined
+  if (disabledBy !== undefined) {
+    console.info(`[negative-ledger] disabled by ${disabledBy === 'env' ? 'DSH_NEGATIVE_LEDGER_DISABLED' : 'config.enabled=false'}`)
+    return createBypassPolicy(disabledBy)
+  }
+
+  try {
+    validatePluginConfig(config)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    startupLogError(`config error; plugin bypassed: ${message}`)
+    return createBypassPolicy('config-error', { at: nowIso(), category: 'startup', message: sanitize(message).slice(0, 240) })
+  }
+
   const backend = config.backend ?? 'sqlite'
-  const store: LedgerStore = backend === 'sqlite'
-    ? new SqliteLedgerStore(config.dir === undefined ? {} : { dir: config.dir })
-    : new JsonlLedgerStore(config.dir === undefined ? {} : { dir: config.dir })
-  const policy = createLedgerPolicy(store, config)
+  let store: LedgerStore
+  try {
+    store = backend === 'sqlite'
+      ? new SqliteLedgerStore(config.dir === undefined ? {} : { dir: config.dir })
+      : new JsonlLedgerStore(config.dir === undefined ? {} : { dir: config.dir })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    startupLogError(`store unavailable; plugin bypassed: ${message}`)
+    return createBypassPolicy('startup', { at: nowIso(), category: 'startup', message: sanitize(message).slice(0, 240) })
+  }
+
+  let policy: PolicyCallbacks
+  try {
+    policy = createLedgerPolicy(store, config)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    startupLogError(`policy initialization failed; plugin bypassed: ${message}`)
+    void store.close().catch(() => {})
+    return createBypassPolicy('startup', { at: nowIso(), category: 'startup', message: sanitize(message).slice(0, 240) })
+  }
 
   ctx.effect(() => () => {
     void (async () => {
@@ -2133,14 +2429,29 @@ export function apply(ctx: DshContextLike, config: Config = {}): void {
   })
 
   ctx.on('tools/pre-execute', async (exec, next) => {
-    const outcome = await policy.preExecute(exec)
+    let outcome: Awaited<ReturnType<PolicyCallbacks['preExecute']>>
+    try {
+      outcome = await policy.preExecute(exec)
+    } catch (error) {
+      // The policy boundary should already catch this; a backstop must still
+      // allow the tool call.
+      console.warn(`[negative-ledger] fail-open (pre backstop): ${sanitize(String(error)).slice(0, 240)}`)
+      return next()
+    }
     if (outcome?.kind === 'deny') return { kind: 'deny', reason: outcome.reason }
     return next()
   })
 
   ctx.on('tools/post-execute', async (exec, result, next) => {
+    // Run downstream first: a ledger failure must not change the tool result.
     const downstream = await next()
-    const contexts = await policy.postExecute(exec, result)
+    let contexts: ContextMessage[] = []
+    try {
+      contexts = await policy.postExecute(exec, result)
+    } catch (error) {
+      console.warn(`[negative-ledger] fail-open (post backstop): ${sanitize(String(error)).slice(0, 240)}`)
+      return downstream
+    }
     if (contexts.length === 0) return downstream
     if (downstream.kind === 'block') {
       return {
@@ -2157,7 +2468,14 @@ export function apply(ctx: DshContextLike, config: Config = {}): void {
 
   ctx.on('fs/observed', (target, observation, actor) => {
     // fs/observed is a synchronous emit: the cache update is synchronous and
-    // the batch invalidation rides a fire-and-forget promise.
-    void policy.observeFs(target, observation, actor).catch(() => {})
+    // the batch invalidation rides a fire-and-forget promise. Never surface a
+    // ledger failure to the host; the policy boundary records it.
+    try {
+      void policy.observeFs(target, observation, actor).catch(() => {})
+    } catch {
+      // captured: a synchronous throw from a broken store must not escape emit
+    }
   })
+
+  return policy
 }

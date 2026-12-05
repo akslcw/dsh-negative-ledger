@@ -312,7 +312,7 @@ decides staleness. Differential tests run the candidate path against a store
 wrapper that forces the old full scan, on both backends, with mixed kinds,
 paths and scopes; the stale sets and the resulting statuses are identical.
 Index-maintenance tests cover evidence updates, failed lease settlement, v0
-import, and v1 -> v2 migration backfill. The 274-test suite has no failures.
+import, and v1 -> v2 migration backfill. The 291-test suite has no failures.
 
 ### Repeat differences and caveats
 
@@ -334,6 +334,64 @@ fsync/GC tails (p99 8.6-10.1ms, max up to ~37ms at 10k).
   not whole-tool latency. No token-savings claim is made.
 - The benchmark is machine-specific (btrfs, powersave); rerun with
   `benchmark/latency/run-matrix.sh` on the target machine.
+
+## Fail-open and kill switch
+
+The contract is fail-open: a ledger failure may lose a warning or a denial, but
+it may not fail, deny, or hang a host tool call. This is a deliberate change
+from the old block-mode `unavailable` posture, which denied fail-closed.
+
+### Kill switch
+
+`DSH_NEGATIVE_LEDGER_DISABLED=1` (also `true`/`yes`/`on`, case-insensitive) or
+`enabled: false` mounts a no-op policy before the store is constructed. No
+store is opened, no other config key is validated, no listener is registered,
+and the ledger directory is not created. The environment variable wins over the
+config; `mode: 'off'` remains the older softer off (store opens, but no query or
+recording) for compatibility.
+
+### Failure classes
+
+| failure | pre-execute | post-execute | fs/observed | visibility |
+|---|---|---|---|---|
+| invalid config | not mounted; host proceeds | — | — | `console.error` once; bypass policy `disabledBy: config-error` |
+| store cannot open/migrate | not mounted; host proceeds | — | — | `console.error` once; `disabledBy: startup`; SQLite handle closed |
+| store query/commit throws | allow | downstream result unchanged | swallowed | counter + one-time `console.warn` |
+| `unavailable` decision | allow | no contexts | — | `failOpen.unavailable` |
+| lease `in-progress` | block-mode deny (normal path) | advisory | — | not counted as fail-open |
+| negotiation timeout | allow | downstream result unchanged | — | `failOpen.timeout` |
+| queue/candidate error | — | — | swallowed | `failOpen.observe` |
+| 3 consecutive runtime failures | circuit bypass for 30s | circuit bypass | circuit bypass | `degraded`, `circuitOpenUntil` |
+
+Pre/post negotiation has a hard `failOpenTimeoutMs` (default 100ms), which
+supersedes `storeBusyDeadlineMs` for a host call. A circuit opens after
+`failOpenAfterFailures` (default 3) consecutive runtime fail-open events and
+closes after `failOpenCooldownMs` (default 30000ms) plus one successful probe.
+Startup failures bypass permanently until restart.
+
+Normal evidence deny, warn-mode advisories, `in-progress` block deny, recording,
+TTL, and lease semantics are unchanged. The timeout only bounds the wait; it
+does not cancel a late store write, so a late lease is left to its TTL or to
+post-execute settlement.
+
+### Health and tests
+
+`createLedgerPolicy(...).health()` returns in-memory state:
+`enabled`, `disabledBy`, `degraded`, `consecutiveFailures`, `circuitOpenUntil`,
+per-category `failOpen` counts (`pre`, `post`, `observe`, `timeout`,
+`unavailable`, `startup`), and `lastError` with a sanitized message. Nothing is
+persisted when the store itself is broken; the stats command will render these
+later. Runtime warnings are one per category, not per call.
+
+The 291-test suite includes fault injection for a corrupt SQLite file, a
+read-only store directory, a query exception, a lease-conflict exception,
+`unavailable` vs `in-progress`, a hung pre-execute released by the timeout, a
+failing `fs/observed` pass, circuit open/probe recovery, invalid config,
+`enabled:false`/env kill switch with no store rows, host post-execute preserving
+the downstream result, and host pre-execute allowing when the policy itself
+throws. `tests/m4-acceptance.test.ts` now asserts block-mode fail-open on
+`unavailable` instead of the old fail-closed deny. Typecheck, build, demo,
+pack-test, and the 37-assertion real-DSH smoke pass.
 
 ## Notification policy
 
@@ -373,7 +431,7 @@ Storage tests cover suppressed counts, persistence, reconciliation and import.
 
 For the 0.5.0 latency release, the gate additionally ran `npm run demo`,
 `npm run pack-test`, the real-DSH smoke (37 assertions), the RSS probe, and the
-full single-process latency matrix twice. The suite is 274/274 with typecheck,
+full single-process latency matrix twice. The suite is 291/291 with typecheck,
 build, and smoke passing. Raw latency results are local and gitignored; the
 reproducible command is `benchmark/latency/run-matrix.sh`.
 

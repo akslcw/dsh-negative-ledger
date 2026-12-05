@@ -91,6 +91,8 @@ Override the row by `id` in a later layer (your profile's `cordis.patch.yml`) â€
   config:
     backend: sqlite       # sqlite (default, transactional) | jsonl (legacy single-process)
     mode: block           # off | warn | block (default warn)
+    enabled: true         # false = complete bypass; DSH_NEGATIVE_LEDGER_DISABLED wins
+    failOpenTimeoutMs: 100
     dir: .ledger          # ledger directory (default .ledger)
     commandRetryAfterMs: 300000   # TTL on auto-recorded command facts
     commandTools: [bash, pwsh]   # recorded as command_failed
@@ -124,6 +126,16 @@ Security posture:
 - Claims never embed raw command text; model-facing previews are control-character-sanitized and length-capped. Raw commands stay in the ledger FILE (they are the fingerprint) â€” the file is written 0600 inside a 0700 directory.
 - The ledger renders facts as quoted data, never as instructions.
 - Single-writer JSONL applies to the legacy backend only; the sqlite backend is multi-process (WAL).
+
+## Fail-open and kill switch
+
+The ledger is **fail-open**: its own failure must never take the host down.
+
+- **Kill switch.** Set `DSH_NEGATIVE_LEDGER_DISABLED=1` (also `true`/`yes`/`on`, case-insensitive) or `enabled: false` in the plugin config. The plugin then mounts in complete bypass: it does not open the store, validate the rest of the config, register listeners, or touch the ledger directory. The environment variable wins; `mode: 'off'` is the older softer off (store still opens, no queries/recording).
+- **Runtime failures.** Any store exception, `unavailable` decision, or timeout in `tools/pre-execute` becomes **allow**; in `tools/post-execute` it becomes **no additional contexts**, preserving the downstream result. `fs/observed` failures are swallowed and counted. The normal evidence deny and the block-mode `in-progress` deny are unchanged.
+- **Bounds.** Pre/post negotiation has a hard `failOpenTimeoutMs` (default 100ms). After `failOpenAfterFailures` (default 3) consecutive fail-open events, a circuit opens for `failOpenCooldownMs` (default 30000ms); one probe after the cooldown closes it on success. This keeps a broken store from adding its timeout to every call.
+- **Startup.** Invalid config or an unopenable/corrupt store is reported once to the console and the plugin mounts in bypass; the host starts normally. A SQLite constructor failure closes the handle it opened.
+- **Visibility.** Runtime fail-open emits a one-time `console.warn` per category and increments in-memory counters. `createLedgerPolicy(...).health()` returns `enabled`, `disabledBy`, `degraded`, `circuitOpenUntil`, per-category fail-open counts, and the last sanitized error. The stats command will render these later; counts are not persisted because the store may be the broken component.
 
 Boundary with `repeat-tool-reminder`: that guard nudges on byte-identical consecutive repeats within one session; the ledger is persistent, evidence-bound, and auto-invalidating across sessions.
 

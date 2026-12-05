@@ -24,7 +24,7 @@ export { SqliteLedgerStore } from './store-sqlite.ts'
 export type { SqliteLedgerStoreOptions } from './store-sqlite.ts'
 export { runCli } from './cli.ts'
 export type { CliResult } from './cli.ts'
-export { apply, createLedgerPolicy, DEFAULT_COMMAND_RECORDING_RULES, name, inject } from './plugin.ts'
+export { apply, createLedgerPolicy, validateLedgerPolicyConfig, DEFAULT_COMMAND_RECORDING_RULES, name, inject } from './plugin.ts'
 export type {
   CommandDependency,
   CommandRecordingPolicy,
@@ -33,6 +33,8 @@ export type {
   ContextMessage,
   DshContextLike,
   ExecLike,
+  FailOpenCategory,
+  FailOpenHealth,
   FsObservationLike,
   FsTargetLike,
   LedgerPolicyConfig,

@@ -260,7 +260,7 @@ describe('M4 dual-process acceptance', () => {
     rmSync(dir, { recursive: true, force: true })
   })
 
-  it('block mode denies fail-closed and warn mode proceeds when the store is unavailable', async () => {
+  it('block and warn modes both proceed when the store is unavailable (fail-open)', async () => {
     const dir = phaseDir()
     const store = new SqliteLedgerStore({ dir })
     await store.recordFact({
@@ -277,10 +277,9 @@ describe('M4 dual-process acceptance', () => {
     const blockPolicy = createLedgerPolicy(store, { mode: 'block', storeBusyDeadlineMs: 300 })
     const warnPolicy = createLedgerPolicy(store, { mode: 'warn', storeBusyDeadlineMs: 300 })
     const exec = { name: 'bash', arguments: { command: 'npm test' }, callId: 'call-busy' }
-    const denied = await blockPolicy.preExecute(exec)
-    assert.equal(denied?.kind, 'deny')
-    assert.ok(denied?.kind === 'deny' && denied.reason.includes('fail-closed'))
+    assert.equal(await blockPolicy.preExecute(exec), undefined)
     assert.equal(await warnPolicy.preExecute(exec), undefined)
+    assert.equal(blockPolicy.health().failOpen.unavailable, 1)
     blocker.exec('ROLLBACK')
     blocker.close()
     await store.close()

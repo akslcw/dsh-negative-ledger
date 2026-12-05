@@ -213,24 +213,29 @@ export class SqliteLedgerStore implements LedgerStore {
     this.#file = join(this.dir, 'ledger.db')
     if (!existsSync(this.dir)) mkdirSync(this.dir, { recursive: true, mode: 0o700 })
     this.#db = openDatabase(this.#file)
-    this.#db.exec('PRAGMA journal_mode = WAL')
-    this.#db.exec('PRAGMA busy_timeout = 100')
-    this.#db.exec('PRAGMA foreign_keys = ON')
-    this.#migrate()
-    this.#deletePreconditions = this.#db.prepare(`DELETE FROM fact_preconditions WHERE fact_id = ?`)
-    this.#insertPrecondition = this.#db.prepare(
-      `INSERT OR IGNORE INTO fact_preconditions (fact_id, witness_key) VALUES (?, ?)`,
-    )
-    this.#candidateFacts = this.#db.prepare(
-      `SELECT DISTINCT f.*, c.duplicate_failures_observed, c.warnings_emitted, c.calls_denied,
-              l.lease_id AS lease_id, l.owner AS lease_owner, l.expires_at AS lease_expires_at
-       FROM fact_preconditions p
-       JOIN facts f ON f.id = p.fact_id
-       LEFT JOIN counters c ON c.fact_id = f.id
-       LEFT JOIN retry_leases l ON l.fact_id = f.id AND l.outcome IS NULL
-       WHERE f.is_current = 1 AND p.witness_key IN (SELECT value FROM json_each(?))
-       ORDER BY f.created_at`,
-    )
+    try {
+      this.#db.exec('PRAGMA journal_mode = WAL')
+      this.#db.exec('PRAGMA busy_timeout = 100')
+      this.#db.exec('PRAGMA foreign_keys = ON')
+      this.#migrate()
+      this.#deletePreconditions = this.#db.prepare(`DELETE FROM fact_preconditions WHERE fact_id = ?`)
+      this.#insertPrecondition = this.#db.prepare(
+        `INSERT OR IGNORE INTO fact_preconditions (fact_id, witness_key) VALUES (?, ?)`,
+      )
+      this.#candidateFacts = this.#db.prepare(
+        `SELECT DISTINCT f.*, c.duplicate_failures_observed, c.warnings_emitted, c.calls_denied,
+                l.lease_id AS lease_id, l.owner AS lease_owner, l.expires_at AS lease_expires_at
+         FROM fact_preconditions p
+         JOIN facts f ON f.id = p.fact_id
+         LEFT JOIN counters c ON c.fact_id = f.id
+         LEFT JOIN retry_leases l ON l.fact_id = f.id AND l.outcome IS NULL
+         WHERE f.is_current = 1 AND p.witness_key IN (SELECT value FROM json_each(?))
+         ORDER BY f.created_at`,
+      )
+    } catch (error) {
+      try { this.#db.close() } catch { /* keep the original error */ }
+      throw error
+    }
   }
 
   #syncPreconditions(factId: string, evidence: Evidence[]): void {
