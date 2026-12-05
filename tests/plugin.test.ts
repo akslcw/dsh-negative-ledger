@@ -556,9 +556,11 @@ describe('apply_patch whole-patch recording', () => {
     cleanup(fixture)
   })
 
-  it('ignores unrouted codes, code-less errors, successes, and malformed arguments', async () => {
+  it('ignores non-file codes, code-less errors, successes, and malformed arguments', async () => {
     const fixture = await setup()
-    await fixture.policy.postExecute(patchExec(), patchFail('FS_NOT_FOUND'))
+    // FS_NOT_FOUND is now a routed per-file patch code; read-state/sandbox
+    // codes remain unrecorded.
+    await fixture.policy.postExecute(patchExec(), patchFail('FS_NOT_OBSERVED'))
     await fixture.policy.postExecute(patchExec(), { isError: true, error: { message: 'boom' } })
     await fixture.policy.postExecute(patchExec(), patchOk())
     await fixture.policy.postExecute(patchExec(''), patchFail('FS_PATCH_MISMATCH'))

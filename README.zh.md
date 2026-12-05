@@ -94,7 +94,7 @@ node src/cli.ts [--dir <path>] [--backend sqlite|jsonl] <list | show <id> | stal
     commandRetryAfterMs: 300000   # 自动记录的命令事实的重试 TTL
     commandTools: [bash, pwsh]   # 记录为 command_failed
     readTools: [read]            # 记录为 file_missing
-    patchTools: [apply_patch]   # 整体记录为 command_failed
+    patchTools: [apply_patch]   # 可归属时逐文件记录；否则整包回退
     commandRecording:            # 按命令细分 shell 记录；内置默认表
       defaultAction: record
       rules:
@@ -112,6 +112,7 @@ node src/cli.ts [--dir <path>] [--backend sqlite|jsonl] <list | show <id> | stal
 - `block`：在 `tools/pre-execute` 派发前 deny。被 deny 的调用仍会流经 post-execute，插件以自己的 deny 前缀识别并跳过，同一次尝试绝不双计。
 - 自动记录的命令事实带短 `after` TTL（`commandRetryAfterMs`，默认 5 分钟）：block 模式到期自动放行，不会因瞬时故障永久锁死命令。`never`/`manual` 只留给显式、可信来源记录的事实。
 - `commandRecording` 在记录前对失败的 shell 命令分类：预期内的非零结果（`grep`/`rg` 无匹配、`diff` 有差异、测试运行器启动失败、HTTP 4xx/5xx）不生成事实，真正的命令/测试失败仍然记录。只改变"什么进账本"；指纹、证据、TTL、lease 语义不变。详见 [RETRY-CONTRACT.md](RETRY-CONTRACT.md)。
+- `apply_patch` 的失败在可安全归属时按文件操作（Add/Update/Delete/Move）逐条记录，包括首操作提交失败被宿主包装成单 refusal 的形态（`FS_PERMISSION_DENIED`、`FS_NOT_FOUND` 及其它文件失败码）；多 refusal 预检、`FS_SAME_TARGET`、解析失败回退到 0.2.0 整包事实。`isError=false` 但 operation 为 failed/unknown 的部分提交不算成功。详见 [RETRY-CONTRACT.md](RETRY-CONTRACT.md)。
 - `off`：完全关闭记录与拦截。
 - `fs/observed` 事件（`present`+version 或 `absent`）与 `file-state` 前提见证一一映射；通过 actor 关联发出观察的 exec，模型传入路径（按 session cwd 作用域化）与解析后的 displayPath 双键见证同一事实；每次观察变化即驱动失效，全程无需自己哈希文件。观察在读（命中与未命中）与写类操作（write/edit/apply_patch）时都会发出；宿主不要求文件先被观察才能写（没有先读后写的门），因此 `file_missing` 事实也会被首次写入自身发出的观察所释放。
 - 成功结果经结算或无 lease 转换达成 resolved——重试成功后提醒撤销。
@@ -157,6 +158,7 @@ commandDependencies:
 - **单写者 JSONL（旧版）**：`backend: jsonl` 保留 v0 单进程存储，供迁移与调试；该后端不支持多进程并发写。默认的 `backend: sqlite` 是事务性 WAL 存储，带唯一索引、幂等操作收据与崩溃恢复。
 - 命令指纹使用调用 agent 的 session cwd；沙箱策略覆盖的 workspace root 对插件不可见。原始命令文本完整保留（不压缩空白），语义不同的 shell 程序不会碰撞，但等价改写的命令会各算一条。
 - shell 记录按命令细分：`commandRecording` 内置默认表跳过预期内非零退出（`grep`/`rg` 1–2、`diff` 1–2、`find` 1、测试运行器启动失败、curl/wget HTTP 4xx/5xx），真正的失败仍记录；复合/包装命令回落到 `defaultAction`（默认 record）。详见 [RETRY-CONTRACT.md](RETRY-CONTRACT.md)。
+- patch 的记录粒度是保守的：预检错误列出多个 refusal 时，宿主只给第一个 code，因此保留整包事实；逐文件键使用模型路径拼写 + cwd 作用域，所以 `a.txt` 与 `./a.txt` 仍算不同（与 read 一致），插件不做 symlink 解析。
 - v0 只做指纹精确匹配，无语义相似检索。
 - `approach_rejected`、`api_unavailable` 两类已进数据模型，尚未接线到工具。
 - 有意不做 token 估算；轨迹实验室（#4）拥有 A/B 与回放 diff。

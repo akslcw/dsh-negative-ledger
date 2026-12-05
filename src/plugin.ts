@@ -8,10 +8,12 @@
  *   `tools/post-execute`.
  * - Non-zero bash/pwsh exits arrive as successful results with
  *   `value.exitCode`; missing-file reads fail with `FS_NOT_FOUND`.
- * - A failed `apply_patch` arrives as an error result carrying a patch
- *   error code (`FS_PATCH_MISMATCH` / `FS_SAME_TARGET` / `FS_ALREADY_EXISTS`);
- *   the call is recorded whole as one `command_failed` fact — the patch
- *   text is the fingerprint, never parsed into per-file facts.
+ * - `apply_patch` failures arrive two ways: a preflight/syntax error result,
+ *   or an `isError=false` commit value whose `operations[]` can carry failed
+ *   or unknown statuses (a partial commit is NOT success). The policy parses
+ *   only file headers and records per-file `command_failed` facts for
+ *   attributable failures; multi-refusal, `FS_SAME_TARGET`, and unparsable
+ *   text fall back to the 0.2.0 whole-patch fact.
  * - `fs/observed` fires on reads and mutations alike; the host does not
  *   gate writes on prior observation (no `FS_NOT_OBSERVED` rejections by
  *   default), so a `file_missing` fact can be invalidated by a write that
@@ -56,10 +58,12 @@
 import { randomUUID } from 'node:crypto'
 import { posix, win32 } from 'node:path'
 import { mismatchedWitnessKinds, retryVerdict } from './pure.ts'
+import { parsePatchOperations } from './patch-plan.ts'
+import type { PatchOperationPlan } from './patch-plan.ts'
 import { JsonlLedgerStore } from './store-jsonl.ts'
 import { SqliteLedgerStore } from './store-sqlite.ts'
 import type { AttemptDecisionResult, FactInput, LedgerStore, OperationMeta, SettleResult, StoreFact } from './store.ts'
-import type { FactKind, NegativeFact, PreconditionEvidence, QueryVerdict } from './types.ts'
+import type { Evidence, FactKind, NegativeFact, PreconditionEvidence, QueryVerdict } from './types.ts'
 
 /** Structural slice of a DSH `ToolExecution` (verified against dsh-tools). */
 export interface ExecLike {
@@ -181,9 +185,10 @@ export interface LedgerPolicyConfig {
    */
   commandRecording?: CommandRecordingPolicy
   /**
-   * Tracked tools whose routed patch failures are recorded whole as one
-   * `command_failed` fact per call (the patch text is the fingerprint; it
-   * is never parsed into per-file facts). Default `['apply_patch']`.
+   * Tracked patch tools. Their patch text is parsed conservatively by file
+   * header; each attributable failure becomes a per-file `command_failed` fact
+   * keyed by operation + path. Multi-refusal / `FS_SAME_TARGET` / unparsable
+   * text falls back to the 0.2.0 whole-patch fact. Default `['apply_patch']`.
    */
   patchTools?: string[]
   /**
@@ -227,6 +232,26 @@ export interface PolicyCallbacks {
 function sanitize(text: string): string {
   // eslint-disable-next-line no-control-regex
   return text.replace(/[\u0000-\u001f\u007f]/g, ' ')
+}
+
+/** Stable patch path key: control characters stripped, separators unified. */
+function patchPathKey(path: string): string {
+  return sanitize(path).replaceAll('\\', '/')
+}
+
+type PatchRefusalKind = 'add' | 'update' | 'delete' | 'move'
+
+/**
+ * Read the single-refusal operation from a host refusal message.
+ * Multi-refusal messages carry only the FIRST failure's code, so attributing
+ * every file would guess; the caller falls back to the whole patch instead.
+ */
+function parseSinglePatchRefusal(message: string): { index: number; kind: PatchRefusalKind; path: string } | undefined {
+  const lines = message.split(/\r?\n/).filter(line => /^- operation \d+ \(/.test(line))
+  if (lines.length !== 1) return undefined
+  const match = PATCH_REFUSAL_LINE.exec(lines[0]!)
+  if (match === null) return undefined
+  return { index: Number(match[1]) - 1, kind: match[2] as PatchRefusalKind, path: match[3]! }
 }
 
 function argsOf(exec: ExecLike): Record<string, unknown> | null {
@@ -335,8 +360,33 @@ interface LeaseGrant {
   staleAtGrant: boolean
 }
 
-/** Routed error codes that prove an `apply_patch` call failed as a patch. */
+/** Routed error codes that prove an `apply_patch` call failed as a patch (0.2.0 whole-patch fallback). */
 const PATCH_ERROR_CODES: ReadonlySet<string> = new Set(['FS_PATCH_MISMATCH', 'FS_SAME_TARGET', 'FS_ALREADY_EXISTS'])
+
+/**
+ * Per-file codes: commit-phase per-operation failures, and a single-refusal
+ * error (the host wraps a first-operation commit failure in the same
+ * preflight-shaped error, so the two are indistinguishable and both name one
+ * operation).
+ */
+const PATCH_FILE_ERROR_CODES: ReadonlySet<string> = new Set([
+  'FS_PATCH_MISMATCH',
+  'FS_ALREADY_EXISTS',
+  'FS_PERMISSION_DENIED',
+  'FS_NOT_FOUND',
+  'FS_NOT_TEXT',
+  'FS_TOO_LARGE',
+  'FS_NOT_REGULAR_FILE',
+])
+
+/** Whole-patch fallback codes: the 0.2.0 three plus every attributable file code. */
+const PATCH_FALLBACK_FILE_CODES: ReadonlySet<string> = new Set([
+  ...PATCH_ERROR_CODES,
+  ...PATCH_FILE_ERROR_CODES,
+])
+
+/** Host refusal line: `- operation 1 (update /abs/a, patch line 2): ...`. */
+const PATCH_REFUSAL_LINE = /^- operation (\d+) \((add|update|delete|move) (.+), patch line \d+\): /
 
 /** Literal stderr markers of a test runner that failed to start, not a red test. */
 const TEST_RUNNER_SETUP_SIGNATURES: readonly string[] = [
@@ -558,6 +608,17 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
   const leases = new Map<string, LeaseGrant>()
   /** In-progress advisories for calls that lost the lease competition. */
   const inProgressNotes = new Map<string, { owner: string; expiresAt: string }>()
+  /**
+   * Patch calls can match several per-file facts at once. Their leases are kept
+   * separately from the single-call command/read map so one patch denial or
+   * settlement never disturbs the existing one-fact-at-a-time paths.
+   */
+  interface PatchLeaseGrant {
+    planIndex: number | undefined
+    attempt: Attempt
+    lease: LeaseGrant
+  }
+  const patchLeases = new Map<string, PatchLeaseGrant[]>()
   /**
    * Pre-dispatch dependency snapshots (see {@link DependencySnapshot}), keyed
    * by SESSION OBJECT and then by call identity. A tool call id is only unique
@@ -800,6 +861,137 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
     return undefined
   }
 
+  /** Parse the file operations of a patch-tool call; undefined means fall back to whole-patch. */
+  function patchPlans(exec: ExecLike): PatchOperationPlan[] | undefined {
+    const args = argsOf(exec)
+    if (args === null || typeof args.input !== 'string' || args.input === '') return undefined
+    return parsePatchOperations(args.input)
+  }
+
+  interface PatchShape {
+    scope: string
+    path: string
+    destination?: string
+    commandLine: string
+    fingerprintJson: string
+  }
+
+  /** Canonical per-file fingerprint; no hunk content and no error code. */
+  function patchShapeFor(exec: ExecLike, plan: PatchOperationPlan): PatchShape {
+    const path = patchPathKey(plan.path)
+    const destination = plan.destination === undefined ? undefined : patchPathKey(plan.destination)
+    // Spec: the synthetic preview is `patch <operation> <path>`; the move
+    // destination lives in its own fingerprint field and in the claim.
+    const commandLine = `patch ${plan.kind} ${path}`
+    return {
+      scope: execCwd(exec),
+      path,
+      ...(destination === undefined ? {} : { destination }),
+      commandLine,
+      fingerprintJson: JSON.stringify({
+        kind: 'command_failed',
+        tool: exec.name,
+        commandLine,
+        patchOperation: plan.kind,
+        patchPath: path,
+        ...(destination === undefined ? {} : { destination }),
+      }),
+    }
+  }
+
+  function patchAttemptFor(exec: ExecLike, plan: PatchOperationPlan): Attempt {
+    const shape = patchShapeFor(exec, plan)
+    return {
+      kind: 'command_failed',
+      scope: shape.scope,
+      fingerprintJson: shape.fingerprintJson,
+      preconditionNow: currentPreconditions(commandEvidenceMaxAgeMs),
+    }
+  }
+
+  /** The legacy exact-patch-text key, kept for reading 0.2.0/0.3.0 facts. */
+  function patchWholeAttempt(exec: ExecLike): Attempt | undefined {
+    const args = argsOf(exec)
+    if (args === null || typeof args.input !== 'string' || args.input === '') return undefined
+    return {
+      kind: 'command_failed',
+      scope: execCwd(exec),
+      fingerprintJson: JSON.stringify({ kind: 'command_failed', tool: exec.name, commandLine: args.input }),
+      preconditionNow: currentPreconditions(commandEvidenceMaxAgeMs),
+    }
+  }
+
+  /**
+   * File-state witnesses for the operation's paths. Commit outcomes and
+   * single-refusal lines carry the host's resolved displayPath; when it is
+   * available it is used, otherwise the scoped model key is the only
+   * candidate. Unsatisfied paths simply contribute no precondition (outcome +
+   * TTL remains).
+   */
+  function patchEvidenceFor(
+    exec: ExecLike,
+    plan: PatchOperationPlan,
+    display: { source?: string; destination?: string } = {},
+  ): Evidence[] {
+    const shape = patchShapeFor(exec, plan)
+    const evidence: Evidence[] = []
+    const candidates: Array<{ path: string; displayPath?: string }> = [
+      { path: shape.path, ...(display.source === undefined ? {} : { displayPath: display.source }) },
+      ...(shape.destination === undefined
+        ? []
+        : [{ path: shape.destination, ...(display.destination === undefined ? {} : { displayPath: display.destination }) }]),
+    ]
+    const seen = new Set<string>()
+    for (const candidate of candidates) {
+      const keys = [candidate.displayPath, scopedModelKey(shape.scope, candidate.path)]
+        .filter((key): key is string => key !== undefined)
+      for (const key of keys) {
+        if (seen.has(key)) continue
+        seen.add(key)
+        const cached = observed.get(key)
+        if (cached === undefined || Date.now() - cached.at > commandEvidenceMaxAgeMs) continue
+        evidence.push(cached.observation.kind === 'present'
+          ? { role: 'precondition', kind: 'file-state', path: key, observed: 'present', version: cached.observation.version }
+          : { role: 'precondition', kind: 'file-state', path: key, observed: 'absent' })
+      }
+    }
+    return evidence
+  }
+
+  function patchFactFor(
+    exec: ExecLike,
+    plan: PatchOperationPlan,
+    code: string,
+    display: { source?: string; destination?: string } = {},
+  ): FactInput {
+    const shape = patchShapeFor(exec, plan)
+    const claim = shape.destination === undefined
+      ? `patch ${plan.kind} failed: ${shape.path} (${code})`
+      : `patch move failed: ${shape.path} -> ${shape.destination} (${code})`
+    return {
+      kind: 'command_failed',
+      scope: shape.scope,
+      fingerprint: shape.fingerprintJson,
+      claim,
+      evidence: [{ role: 'outcome', kind: 'error-code', code }, ...patchEvidenceFor(exec, plan, display)],
+      retryCondition: { type: 'after', at: new Date(Date.now() + commandRetryAfterMs).toISOString() },
+    }
+  }
+
+  /** The 0.2.0 whole-patch fact used for unattributable/fallback failures. */
+  function patchWholeFact(exec: ExecLike, code: string): FactInput | undefined {
+    const args = argsOf(exec)
+    if (args === null || typeof args.input !== 'string' || args.input === '') return undefined
+    return {
+      kind: 'command_failed',
+      scope: execCwd(exec),
+      fingerprint: JSON.stringify({ kind: 'command_failed', tool: exec.name, commandLine: args.input }),
+      claim: `patch failed: ${code} (${exec.name})`,
+      evidence: [{ role: 'outcome', kind: 'error-code', code }],
+      retryCondition: { type: 'after', at: new Date(Date.now() + commandRetryAfterMs).toISOString() },
+    }
+  }
+
   /**
    * Whether a failed shell command is a fact the ledger should record. This is
    * the only classification gate; it reads the exit code, the lexical command
@@ -892,9 +1084,25 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
     }
     if (patchTools.has(exec.name)) {
       if (typeof args.input !== 'string' || args.input === '') return undefined
-      if (!result.isError) return undefined
-      const code = result.error?.info?.code
-      if (code === undefined || !PATCH_ERROR_CODES.has(code)) return undefined
+      let code: string | undefined
+      if (result.isError) {
+        code = result.error?.info?.code
+      } else {
+        // An unparsable patch that partially committed still has a failed
+        // operation; keep the 0.2.0 whole-patch fact when its code was one the
+        // old path recorded. A release here would lose a real failure.
+        const value = asRecord(result.value)
+        if (value?.phase === 'commit' && Array.isArray(value.operations)) {
+          for (const rawOperation of value.operations) {
+            const operation = asRecord(rawOperation)
+            if (operation?.status === 'failed' && typeof operation.code === 'string' && PATCH_FALLBACK_FILE_CODES.has(operation.code)) {
+              code = operation.code
+              break
+            }
+          }
+        }
+      }
+      if (code === undefined || !PATCH_FALLBACK_FILE_CODES.has(code)) return undefined
       return {
         kind: 'command_failed',
         scope: execCwd(exec),
@@ -907,6 +1115,21 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
     return undefined
   }
 
+  /**
+   * Whether a patch result is a complete success. A commit value can be
+   * `isError=false` while later operations failed or are unknown; those must
+   * never resolve a fact or count as success.
+   */
+  function patchResultCompleted(result: ResultLike): boolean {
+    if (result.isError) return false
+    const value = asRecord(result.value)
+    // Custom/legacy patch tools without the host commit shape keep the old
+    // non-error success behavior.
+    if (value?.phase !== 'commit') return true
+    if (value.cancelled === true || !Array.isArray(value.operations)) return false
+    return value.operations.every(operation => asRecord(operation)?.status === 'completed')
+  }
+
   /** Whether a settled call proves the attempted action now succeeds. */
   function isSuccess(exec: ExecLike, result: ResultLike): boolean {
     if (result.isError) return false
@@ -914,7 +1137,14 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
       const value = (result.value ?? null) as Record<string, unknown> | null
       return typeof value?.exitCode === 'number' && value.exitCode === 0
     }
-    return readTools.has(exec.name) || patchTools.has(exec.name)
+    if (patchTools.has(exec.name)) return patchResultCompleted(result)
+    return readTools.has(exec.name)
+  }
+
+  function clearPatchState(exec: ExecLike): void {
+    const key = callKey(exec)
+    patchLeases.delete(key)
+    inProgressNotes.delete(key)
   }
 
   function verdictFor(fact: NegativeFact, preconditionNow: PreconditionEvidence[]): QueryVerdict {
@@ -1162,6 +1392,438 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
     return undefined
   }
 
+  async function settlePatchLease(
+    grant: PatchLeaseGrant,
+    request: { kind: 'succeeded' } | { kind: 'failed'; fact: FactInput } | { kind: 'released' },
+    exec: ExecLike,
+  ): Promise<SettleResult> {
+    try {
+      if (request.kind === 'succeeded') {
+        return await store.settleLease({
+          kind: 'succeeded', leaseId: grant.lease.leaseId, owner: grant.lease.owner, meta: opMeta(exec),
+        })
+      }
+      if (request.kind === 'released') {
+        return await store.settleLease({
+          kind: 'released', leaseId: grant.lease.leaseId, owner: grant.lease.owner, meta: opMeta(exec),
+        })
+      }
+      return await store.settleLease({
+        kind: 'failed', leaseId: grant.lease.leaseId, owner: grant.lease.owner, fact: request.fact, meta: opMeta(exec),
+      })
+    } catch (error) {
+      if (!/store-busy/.test(String(error))) throw error
+      return 'not-active'
+    }
+  }
+
+  async function releasePatchLeases(grants: readonly PatchLeaseGrant[], exec: ExecLike): Promise<void> {
+    for (const grant of grants) await settlePatchLease(grant, { kind: 'released' }, exec)
+  }
+
+  async function noteStaleGrant(grant: PatchLeaseGrant, contexts: ContextMessage[]): Promise<void> {
+    if (!grant.lease.staleAtGrant) return
+    const entry = await store.getFact(grant.attempt.scope, grant.attempt.kind, grant.attempt.fingerprintJson)
+    if (entry !== undefined) contexts.push(staleNote(entry.fact))
+  }
+
+  /** Resolve one per-file or legacy fact after a completed operation. */
+  async function resolvePatchAttempt(exec: ExecLike, attempt: Attempt | undefined, contexts: ContextMessage[]): Promise<void> {
+    if (attempt === undefined) return
+    const entry = await store.getFact(attempt.scope, attempt.kind, attempt.fingerprintJson)
+    if (entry === undefined) return
+    const verdict = verdictFor(entry.fact, attempt.preconditionNow)
+    if (verdict === 'stale-allow') contexts.push(staleNote(entry.fact))
+    // A successful retry resets this session's notification suppression.
+    warningBucket(exec).delete(entry.fact.id)
+    // A fact under another agent's active lease may only change through its holder.
+    if (entry.lease !== undefined || entry.fact.status === 'resolved') return
+    try {
+      await store.transitionFacts([{
+        id: entry.fact.id,
+        expectedRevision: entry.revision,
+        transition: {
+          kind: 'resolved',
+          at: nowIso(),
+          ...(exec.callId !== undefined ? { via: exec.callId } : {}),
+        },
+      }], opMeta(exec))
+    } catch (error) {
+      if (!/store-busy/.test(String(error)) && !/revision conflict/.test(String(error))) throw error
+    }
+  }
+
+  /**
+   * Count an observed repeat and decide whether its advisory is emitted. This
+   * mirrors the command/read no-lease path: `observe-warn` increments
+   * duplicateFailuresObserved/warningsEmitted, while `recordFact` appends the
+   * new evidence version.
+   */
+  async function observePatchRepeat(
+    exec: ExecLike,
+    attempt: Attempt,
+    entry: StoreFact,
+    failure: FactInput,
+  ): Promise<NegativeFact | undefined> {
+    const bucket = warningBucket(exec)
+    const signature = JSON.stringify(failure.evidence)
+    for (;;) {
+      const pendingWarning = bucket.get(entry.fact.id)
+      if (pendingWarning === undefined) break
+      await pendingWarning.settled
+      if (bucket.get(entry.fact.id) === pendingWarning) break
+    }
+    const previous = bucket.get(entry.fact.id)
+    let release!: () => void
+    const stamp = { signature, at: Date.now(), settled: new Promise<void>(resolve => { release = resolve }) }
+    const emitWarning = warningRepeatAfterMs === 0 || previous === undefined
+      || previous.signature !== signature || stamp.at - previous.at >= warningRepeatAfterMs
+    if (emitWarning) {
+      bucket.delete(entry.fact.id)
+      bucket.set(entry.fact.id, stamp)
+      if (bucket.size > 256) bucket.delete(bucket.keys().next().value!)
+    }
+    let applied = false
+    try {
+      const decision = await commitWithRetry(attempt, current => ({
+        factId: current.fact.id,
+        expectedRevision: current.revision,
+        decision: 'observe-warn',
+        emitWarning,
+        meta: opMeta(exec),
+      }))
+      applied = decision.kind === 'applied'
+      return applied && emitWarning ? entry.fact : undefined
+    } finally {
+      if (!applied && emitWarning && bucket.get(entry.fact.id) === stamp) {
+        if (previous === undefined) bucket.delete(entry.fact.id)
+        else bucket.set(entry.fact.id, previous)
+      }
+      release()
+    }
+  }
+
+  async function recordPatchFailure(
+    exec: ExecLike,
+    attempt: Attempt | undefined,
+    fact: FactInput,
+    grant: PatchLeaseGrant | undefined,
+    contexts: ContextMessage[],
+  ): Promise<{ repeat: boolean; warned: boolean }> {
+    // Query BEFORE recording so a first failure never turns into a self-warning.
+    // The same path serves a direct post-execute call and a parsed patch whose
+    // precheck only decided not to deny.
+    let repeat = false
+    let warned = false
+    let repeatFact: NegativeFact | undefined
+    if (mode === 'warn' && grant === undefined && attempt !== undefined) {
+      const entry = await store.getFact(fact.scope, fact.kind, fact.fingerprint)
+      if (entry !== undefined) {
+        const verdict = verdictFor(entry.fact, attempt.preconditionNow)
+        if (verdict === 'warn' || verdict === 'block') {
+          repeat = true
+          repeatFact = await observePatchRepeat(exec, attempt, entry, fact)
+        }
+      }
+    }
+    let recorded: StoreFact | undefined
+    if (grant !== undefined) {
+      await settlePatchLease(grant, { kind: 'failed', fact }, exec)
+    } else {
+      try {
+        recorded = await store.recordFact(fact, opMeta(exec))
+      } catch (error) {
+        // A concurrent lease holder owns this fact, or the store is busy.
+        if (!/active verification lease/.test(String(error)) && !/store-busy/.test(String(error))) throw error
+      }
+    }
+    if (mode === 'warn' && repeatFact !== undefined) {
+      contexts.push(warnMessage(recorded?.fact ?? repeatFact, attempt?.preconditionNow ?? currentPreconditions(commandEvidenceMaxAgeMs)))
+      warned = true
+    }
+    return { repeat, warned }
+  }
+
+  /**
+   * Pre-dispatch guard for a parsed patch: query every file operation plus the
+   * legacy exact-text fact. Any blocking/warn fact denies the WHOLE patch in
+   * block mode; verification retries lease each matched fact independently.
+   */
+  async function preExecutePatch(exec: ExecLike, plans: PatchOperationPlan[]): Promise<PreExecuteOutcome | undefined> {
+    const key = callKey(exec)
+    patchLeases.delete(key)
+    type PatchFinding = {
+      planIndex: number | undefined
+      attempt: Attempt
+      entry: StoreFact
+      verdict: QueryVerdict
+      fact: NegativeFact
+    }
+    const findings: PatchFinding[] = []
+    // A patch may touch the same file twice (two hunks as separate operations).
+    // Both plans share one fingerprint/fact; dedupe so precheck cannot compete
+    // with its own lease and deny an allowed retry.
+    const seenFacts = new Set<string>()
+    const addFinding = (finding: PatchFinding): void => {
+      const factKey = `${finding.attempt.scope}\u0000${finding.attempt.kind}\u0000${finding.attempt.fingerprintJson}`
+      if (seenFacts.has(factKey)) return
+      seenFacts.add(factKey)
+      findings.push(finding)
+    }
+    for (const plan of plans) {
+      const attempt = patchAttemptFor(exec, plan)
+      const entry = await store.getFact(attempt.scope, attempt.kind, attempt.fingerprintJson)
+      if (entry !== undefined) {
+        addFinding({ planIndex: plan.index, attempt, entry, verdict: verdictFor(entry.fact, attempt.preconditionNow), fact: entry.fact })
+      }
+    }
+    const legacyAttempt = patchWholeAttempt(exec)
+    if (legacyAttempt !== undefined) {
+      const entry = await store.getFact(legacyAttempt.scope, legacyAttempt.kind, legacyAttempt.fingerprintJson)
+      if (entry !== undefined) {
+        addFinding({ planIndex: undefined, attempt: legacyAttempt, entry, verdict: verdictFor(entry.fact, legacyAttempt.preconditionNow), fact: entry.fact })
+      }
+    }
+
+    if (mode === 'block') {
+      const blocking = findings.filter(finding => finding.verdict === 'block' || finding.verdict === 'warn')
+      if (blocking.length > 0) {
+        const first = blocking[0]!
+        const result = await commitWithRetry(first.attempt, current => ({
+          factId: current.fact.id,
+          expectedRevision: current.revision,
+          decision: 'deny',
+          meta: opMeta(exec),
+        }))
+        if (result.kind !== 'applied') {
+          return { kind: 'deny', reason: 'blocked by negative-ledger: store unavailable (fail-closed)' }
+        }
+        const also = blocking.slice(1)
+        const shown = also.slice(0, 3).map(finding => `also: ${finding.fact.claim}`)
+        if (also.length > shown.length) shown.push(`and ${also.length - shown.length} more file(s)`)
+        const reason = [denyReason(first.fact, first.attempt.preconditionNow), ...shown].join('; ')
+        return { kind: 'deny', reason }
+      }
+    }
+
+    const grants: PatchLeaseGrant[] = []
+    for (const finding of findings) {
+      if (finding.verdict !== 'allow' && finding.verdict !== 'stale-allow') continue
+      // A verification retry resets this session's suppression entry, exactly
+      // as the single-attempt guard does.
+      warningBucket(exec).delete(finding.fact.id)
+      if (finding.verdict === 'stale-allow') {
+        try {
+          await store.transitionFacts([{
+            id: finding.fact.id,
+            expectedRevision: finding.entry.revision,
+            transition: {
+              kind: 'stale',
+              at: nowIso(),
+              staleWitnesses: mismatchedWitnessKinds(finding.fact, finding.attempt.preconditionNow),
+            },
+          }], opMeta(exec))
+        } catch (error) {
+          if (!/revision conflict/.test(String(error)) && !/store-busy/.test(String(error))) throw error
+        }
+      }
+      const leaseRequest = { leaseId: randomUUID(), owner: key, ttlMs: leaseTtlMs }
+      const result = await commitWithRetry(finding.attempt, current => ({
+        factId: current.fact.id,
+        expectedRevision: current.revision,
+        decision: 'verify-retry',
+        meta: opMeta(exec),
+        leaseRequest,
+      }))
+      if (result.kind === 'applied') {
+        grants.push({
+          planIndex: finding.planIndex,
+          attempt: finding.attempt,
+          lease: {
+            leaseId: leaseRequest.leaseId,
+            factId: finding.fact.id,
+            owner: leaseRequest.owner,
+            staleAtGrant: finding.verdict === 'stale-allow' || finding.fact.status === 'stale',
+          },
+        })
+        continue
+      }
+      if (result.kind === 'in-progress') {
+        if (mode === 'block') {
+          await releasePatchLeases(grants, exec)
+          return { kind: 'deny', reason: `blocked by negative-ledger: verification retry already in progress by ${result.owner} (until ${result.expiresAt})` }
+        }
+        inProgressNotes.set(key, { owner: result.owner, expiresAt: result.expiresAt })
+        continue
+      }
+      if (mode === 'block') {
+        await releasePatchLeases(grants, exec)
+        return { kind: 'deny', reason: 'blocked by negative-ledger: store unavailable (fail-closed)' }
+      }
+    }
+    if (grants.length > 0) patchLeases.set(key, grants)
+    return undefined
+  }
+
+  /** Post-dispatch settlement/recording for a parsed patch. */
+  async function postExecutePatch(exec: ExecLike, result: ResultLike, plans: PatchOperationPlan[]): Promise<ContextMessage[]> {
+    const key = callKey(exec)
+    const grants = patchLeases.get(key) ?? []
+    patchLeases.delete(key)
+    const note = inProgressNotes.get(key)
+    if (note !== undefined) inProgressNotes.delete(key)
+    const contexts: ContextMessage[] = []
+    const consumed = new Set<PatchLeaseGrant>()
+    const grantFor = (planIndex: number | undefined): PatchLeaseGrant | undefined =>
+      grants.find(grant => grant.planIndex === planIndex)
+    const grantForPlan = (plan: PatchOperationPlan): PatchLeaseGrant | undefined => {
+      const shape = patchShapeFor(exec, plan)
+      return grants.find(grant =>
+        grant.planIndex !== undefined
+        && grant.attempt.scope === shape.scope
+        && grant.attempt.fingerprintJson === shape.fingerprintJson)
+    }
+    const release = async (grant: PatchLeaseGrant | undefined): Promise<void> => {
+      if (grant === undefined || consumed.has(grant)) return
+      consumed.add(grant)
+      await settlePatchLease(grant, { kind: 'released' }, exec)
+    }
+    const succeed = async (grant: PatchLeaseGrant): Promise<void> => {
+      // Two operations can share one fact; settle its lease once.
+      if (consumed.has(grant)) return
+      consumed.add(grant)
+      const settled = await settlePatchLease(grant, { kind: 'succeeded' }, exec)
+      if (settled === 'applied') await noteStaleGrant(grant, contexts)
+    }
+    /**
+     * Keep a 0.2.0/0.3.0 whole-patch fact advisory alive across the migration:
+     * a first per-file failure has no per-file repeat to warn about, so the
+     * exact-text legacy fact supplies the repeat advisory instead. Never used
+     * when a per-file repeat existed (would double-count) or a legacy lease is
+     * held (a verification retry does not warn).
+     */
+    const maybeWarnLegacy = async (code: string): Promise<void> => {
+      if (mode !== 'warn' || grantFor(undefined) !== undefined) return
+      const attempt = patchWholeAttempt(exec)
+      if (attempt === undefined) return
+      const entry = await store.getFact(attempt.scope, attempt.kind, attempt.fingerprintJson)
+      if (entry === undefined || entry.lease !== undefined) return
+      const verdict = verdictFor(entry.fact, attempt.preconditionNow)
+      if (verdict !== 'warn' && verdict !== 'block') return
+      const whole = patchWholeFact(exec, code)
+      if (whole === undefined) return
+      const warning = await observePatchRepeat(exec, attempt, entry, whole)
+      if (warning !== undefined) contexts.push(warnMessage(warning, attempt.preconditionNow))
+    }
+
+    if (result.isError) {
+      const code = result.error?.info?.code
+      const single = parseSinglePatchRefusal(typeof result.error?.message === 'string' ? result.error.message : '')
+      let handled = false
+      if (code !== undefined && single !== undefined && PATCH_FILE_ERROR_CODES.has(code)) {
+        const plan = plans[single.index]
+        if (plan !== undefined && plan.kind === single.kind) {
+          const grant = grantForPlan(plan)
+          if (grant !== undefined) consumed.add(grant)
+          const outcome = await recordPatchFailure(
+            exec,
+            patchAttemptFor(exec, plan),
+            patchFactFor(exec, plan, code, { source: single.path }),
+            grant,
+            contexts,
+          )
+          if (grant === undefined && !outcome.repeat) await maybeWarnLegacy(code)
+          handled = true
+        }
+      }
+      if (!handled && code !== undefined && PATCH_FALLBACK_FILE_CODES.has(code)) {
+        const fact = patchWholeFact(exec, code)
+        if (fact !== undefined) {
+          const grant = grantFor(undefined)
+          if (grant !== undefined) consumed.add(grant)
+          await recordPatchFailure(exec, patchWholeAttempt(exec), fact, grant, contexts)
+          handled = true
+        }
+      }
+      for (const grant of grants) await release(grant)
+      if (note !== undefined) contexts.push(inProgressMessage(note))
+      return contexts
+    }
+
+    const raw = asRecord(result.value)
+    if (raw?.phase === 'commit' && Array.isArray(raw.operations)) {
+      const outcomes = raw.operations
+      const cancelled = raw.cancelled === true
+      let allCompleted = !cancelled && outcomes.length === plans.length
+      const seenPlans = new Set<number>()
+      for (const rawOutcome of outcomes) {
+        const outcome = asRecord(rawOutcome)
+        if (outcome === undefined || typeof outcome.index !== 'number' || typeof outcome.status !== 'string') {
+          allCompleted = false
+          continue
+        }
+        const plan = plans[outcome.index]
+        if (plan === undefined || outcome.kind !== plan.kind || seenPlans.has(plan.index)) {
+          allCompleted = false
+          continue
+        }
+        seenPlans.add(plan.index)
+        const grant = grantForPlan(plan)
+        if (outcome.status === 'completed') {
+          if (grant !== undefined) await succeed(grant)
+          else await resolvePatchAttempt(exec, patchAttemptFor(exec, plan), contexts)
+          continue
+        }
+        allCompleted = false
+        if (outcome.status === 'failed') {
+          const code = typeof outcome.code === 'string' ? outcome.code : undefined
+          if (code === 'FS_SAME_TARGET') {
+            // Whole-operation semantics cannot be attributed to one file.
+            const fact = patchWholeFact(exec, code)
+            const legacyGrant = grantFor(undefined)
+            if (legacyGrant !== undefined) consumed.add(legacyGrant)
+            if (fact !== undefined) await recordPatchFailure(exec, patchWholeAttempt(exec), fact, legacyGrant, contexts)
+            await release(grant)
+          } else if (code !== undefined && PATCH_FILE_ERROR_CODES.has(code)) {
+            const fact = patchFactFor(exec, plan, code, {
+              ...(typeof outcome.path === 'string' ? { source: outcome.path } : {}),
+              ...(typeof outcome.destination === 'string' ? { destination: outcome.destination } : {}),
+            })
+            const activeGrant = grant !== undefined && !consumed.has(grant) ? grant : undefined
+            if (activeGrant !== undefined) consumed.add(activeGrant)
+            const recorded = await recordPatchFailure(exec, patchAttemptFor(exec, plan), fact, activeGrant, contexts)
+            if (activeGrant === undefined && !recorded.repeat) await maybeWarnLegacy(code)
+          } else {
+            await release(grant)
+          }
+        } else {
+          // unknown / skipped: never claim success or a disproven file effect.
+          await release(grant)
+        }
+      }
+      if (seenPlans.size !== plans.length) allCompleted = false
+      const legacyGrant = grantFor(undefined)
+      if (allCompleted) {
+        if (legacyGrant !== undefined) await succeed(legacyGrant)
+        else await resolvePatchAttempt(exec, patchWholeAttempt(exec), contexts)
+      } else {
+        await release(legacyGrant)
+      }
+      for (const grant of grants) await release(grant)
+      if (note !== undefined) contexts.push(inProgressMessage(note))
+      return contexts
+    }
+
+    // A non-error result without the host commit shape (custom patch tool):
+    // preserve the legacy exact-text success behavior.
+    const legacyGrant = grantFor(undefined)
+    if (legacyGrant !== undefined) await succeed(legacyGrant)
+    else await resolvePatchAttempt(exec, patchWholeAttempt(exec), contexts)
+    for (const grant of grants) await release(grant)
+    if (note !== undefined) contexts.push(inProgressMessage(note))
+    return contexts
+  }
+
   return {
     async observeFs(target, observation, actor) {
       const cached = { observation, at: Date.now() }
@@ -1214,6 +1876,15 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
 
     async preExecute(exec) {
       if (mode === 'off' || !tracked(exec.name)) return undefined
+      if (patchTools.has(exec.name)) {
+        const plans = patchPlans(exec)
+        if (plans !== undefined) {
+          // Patch dependencies are file-state observations, not declared
+          // command dependencies; the call is still frozen for parity.
+          freezeCommandDependencies(exec)
+          return preExecutePatch(exec, plans)
+        }
+      }
       const attempt = attemptFor(exec)
       if (attempt === undefined) return undefined
       // Freeze declared dependencies before dispatch; this is the only place a
@@ -1231,7 +1902,15 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
       // post-execute as an isError result carrying our denial reason.
       if (result.isError && typeof result.error?.message === 'string'
         && result.error.message.startsWith('blocked by negative-ledger')) {
+        clearPatchState(exec)
         return []
+      }
+      if (patchTools.has(exec.name)) {
+        const plans = patchPlans(exec)
+        if (plans !== undefined) return postExecutePatch(exec, result, plans)
+        // The parser refused this patch; fall through to the 0.2.0 whole-patch
+        // path and drop any stale patch-call bookkeeping.
+        clearPatchState(exec)
       }
       const attempt = attemptFor(exec)
       if (attempt === undefined) return []

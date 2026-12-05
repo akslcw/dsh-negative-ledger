@@ -117,7 +117,7 @@ case-insensitive substring match and requires `action: record`.
 | `curl` | conditional | `1`, `3`, `22` skip; other non-zero record | transport failures are real; HTTP 4xx/5xx (`-f` exit 22) is an application response |
 | `wget` | conditional | `8` skip; other non-zero record | 8 is a server error response; network failures record |
 | `read` | record only `FS_NOT_FOUND` | unchanged | other filesystem errors are not “file absent” |
-| `apply_patch` | record the three patch codes | unchanged, whole patch | per-file gating is a later change |
+| `apply_patch` | conditional | attributable per-file failures record per-file; `FS_SAME_TARGET` / multi-refusal / unparsable text fall back to the whole patch | per-file gating; see below |
 | untracked tools | skip | — | only command/read/patch tool families are tracked |
 
 ```yaml
@@ -149,6 +149,81 @@ A harness timeout that leaves `exitCode` null remains unrecorded (unchanged);
 an OS `timeout` command's numeric `124` is an ordinary non-zero exit under the
 generic shell rule. DSH-native `grep`/`glob` tools are not `commandTools` and are
 not touched by this policy; it applies to shell invocations (`bash`/`pwsh`).
+
+## apply_patch per-file recording
+
+The patch text is parsed conservatively by file header only (`*** Add File:`,
+`*** Update File:`, `*** Move to:`, `*** Delete File:`); hunk contents are never
+interpreted. A text the parser cannot classify unambiguously falls back to the
+0.2.0 whole-patch fact instead of inventing an operation.
+
+**Per-file fact.** Kind `command_failed`; scope is the session cwd; fingerprint
+is `{kind, tool, commandLine: 'patch <operation> <path>', patchOperation,
+patchPath, destination?}` (no hunk content, no error code). `commandLine` is a
+synthetic model-facing preview, not the patch text. Claim is
+`patch <operation> failed: <path> (<code>)`, or
+`patch move failed: <source> -> <destination> (<code>)`. Evidence is the outcome
+error code plus any fresh `file-state` witnesses the policy already holds for
+those paths; the retry condition is the usual `after` TTL.
+
+**Single-refusal failures.** The host aggregates all refusals but keeps only
+the first code, and it wraps a first-operation commit failure in the same
+preflight-shaped error. A single-refusal message whose code is in the
+file-failure set (`FS_PATCH_MISMATCH`, `FS_ALREADY_EXISTS`,
+`FS_PERMISSION_DENIED`, `FS_NOT_FOUND`, `FS_NOT_TEXT`, `FS_TOO_LARGE`,
+`FS_NOT_REGULAR_FILE`) is attributed to that operation, regardless of whether
+the host produced it during preflight or at the first commit operation.
+`FS_SAME_TARGET`, multi-refusal messages, an operation-index mismatch, and
+unparsable text fall back to the whole patch. `FS_NOT_OBSERVED`,
+`FS_STALE_VERSION`, `FS_SANDBOX_DENIED`, `FS_ABORTED`, and `FS_IO_ERROR`
+remain unrecorded (read state, sandbox, cancellation, or uncertainty — not a
+disproven file effect).
+
+**Commit results.** A patch can return `isError=false` with
+`operations[].status = failed/unknown/skipped`. A partial commit is **not**
+success. Completed operations resolve that operation's fact; `failed`
+operations with a file-failure code record a per-file fact; `unknown` and
+`skipped` release leases and record nothing. The exact-text legacy fact resolves
+only when every operation completed. Commit-phase file codes are
+`FS_PATCH_MISMATCH`, `FS_ALREADY_EXISTS`, `FS_PERMISSION_DENIED`,
+`FS_NOT_FOUND`, `FS_NOT_TEXT`, `FS_TOO_LARGE`, `FS_NOT_REGULAR_FILE`;
+`FS_NOT_OBSERVED`, `FS_STALE_VERSION`, `FS_SANDBOX_DENIED`, `FS_ABORTED`, and
+`FS_IO_ERROR` remain unrecorded. The same file-failure set covers a
+single-refusal error of either phase: a preflight refusal and a first-operation
+commit wrapper are indistinguishable on the plugin side, and both name one
+operation. A multi-refusal error still uses the whole-patch fallback because
+only the first code is available.
+
+**Precheck and leases.** Every operation plus the legacy exact-text fact is
+queried. In `block` mode any matching `warn`/`block` verdict denies the whole
+patch (a patch cannot be partially applied); the denial names the blocking
+file(s) and counts one dispatch denial on the first blocking fact. In `warn`
+mode the patch proceeds and the failed operation's advisory is emitted after
+execution. Each `allow`/`stale-allow` fact competes for its own lease; a
+completed operation settles its lease successfully, a failed one settles it with
+the new per-file fact, and skipped/unknown operations release it.
+
+**Coexistence.** New attributable failures write per-file facts. Existing
+whole-patch facts are still read and still resolve on an exact-text full
+success; an attributable per-file failure never rewrites them and is not
+dual-written. A fallback whole-patch failure of the same text still updates the
+legacy key, exactly as 0.2.0 did. Whole-patch writes exist only for the fallback
+cases above.
+
+**Paths.** `patchPath` is the model's spelling with control characters removed
+and `\` normalized to `/`, scoped by cwd; `.`/`..` and symlinks are not
+lexically resolved. This matches the existing `file_missing` key shape, so a
+read of `a.txt` can meet a patch of `a.txt`; `a.txt` and `./a.txt` remain
+distinct, as they already are for reads. Evidence witnesses use the host's
+resolved `displayPath` when the commit value or single-refusal line provides
+one. The key shape is
+shared with `file_missing`, but a patch fact stays a `command_failed` fact
+keyed by operation, so it does not merge with a read's `file_missing` fact;
+only the spelling/scope convention is common.
+
+**Move.** A move failure is one fact carrying both source and destination; the
+precheck key requires both. `FS_SAME_TARGET` is a whole-operation semantic and
+falls back to the whole patch.
 
 ## Notification policy
 

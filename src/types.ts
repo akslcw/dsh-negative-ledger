@@ -24,7 +24,21 @@ export type FactKind =
  * identical relative paths in different projects never collide.
  */
 export type Fingerprint =
-  | { kind: 'command_failed'; tool: string; commandLine: string; cwd: string; envHash?: string }
+  | {
+    kind: 'command_failed'
+    tool: string
+    commandLine: string
+    cwd: string
+    envHash?: string
+    /**
+     * Per-file apply_patch facts reuse `command_failed` but key on the
+     * operation and path instead of the whole patch text. `commandLine` then
+     * carries a synthetic `patch <operation> <path>` preview.
+     */
+    patchOperation?: 'add' | 'update' | 'delete' | 'move'
+    patchPath?: string
+    destination?: string
+  }
   | { kind: 'file_missing'; path: string; cwd: string }
   | { kind: 'approach_rejected'; taskHash: string }
   | { kind: 'api_unavailable'; endpoint: string }
