@@ -73,7 +73,7 @@ node src/cli.ts [--dir <path>] [--backend sqlite|jsonl] <list | show <id> | stal
 
 ## DSH 接入
 
-兼容性：已在 `@deepseek-ai/dsh-tools` `0.1.1-rc.2` 上验证。包中以可选 peer 声明 `>=0.1.1-rc.2 <0.2.0`，既标明支持的 DSH 事件接口范围，也不会额外安装第二份 DSH 运行时。
+兼容性：已在 `@deepseek-ai/dsh-tools` `0.2.2-rc.5` 上验证。包中以可选 peer 声明 `>=0.1.1-rc.2 <0.3.0`，既标明支持的 DSH 事件接口范围，也不会额外安装第二份 DSH 运行时。
 
 随包发布的 bundle 层即：
 
@@ -133,6 +133,42 @@ node src/cli.ts [--dir <path>] [--backend sqlite|jsonl] <list | show <id> | stal
 `warningRepeatAfterMs` 默认 `60000`：同一策略实例、会话和事实的重复提醒在该间隔内去重；设为 `0` 可关闭去重，单独评估提示文案。失败证据改变、间隔到期或合法验证重试会允许再次提醒。去重仅保存在内存，每个会话最多 256 条；其他会话独立提醒，block 拒绝原因始终返回。
 
 提醒不再附带累计统计；使用 CLI `stats` 查看。被去重的重复失败仍计入 `duplicateFailuresObserved`，只有实际附加的重复提醒增加 `warningsEmitted`。这一变化尚未进行在线成本实验，不能据此宣称节省 token。开发验收与 P2 边界见 [重试契约](RETRY-CONTRACT.md)。
+
+## 延迟与开销（实测）
+
+插件不调用模型、不访问网络；在线开销是本账本的本地工作。`benchmark/latency` 用 `process.hrtime.bigint()` 在合成混合账本（1/3 `command_failed`、1/3 `file_missing`、1/3 逐文件 `apply_patch`）上测进程内路径。每个 cell 使用 N=1000、200 次 warmup、两轮独立运行、独立账本副本和独立 warmup 副本；百分位为 nearest-rank。`mode: off` 为对照。
+
+机器：ASUS ROG Strix G614JV，Intel Core i7-13650HX（14C/20T），15 GiB，Linux 7.3.6-11-omarchy，btrfs，Node 26.14.0，better-sqlite3 13.0.3，powersave governor。这是进程内微基准，不是 [`benchmark/PROTOCOL.md`](benchmark/PROTOCOL.md) 的模型在环正式实验。
+
+p95，毫秒（run 1）。规模列为无关种子事实数；命中/重复/失效 cell 额外带 1 条目标事实。`net @10k` 为 10,000 事实时 p95 减去 `mode: off` p95。
+
+**SQLite**
+
+| 路径 | 0 | 100 | 1,000 | 10,000 | net @10k |
+|---|---:|---:|---:|---:|---:|
+| pre-execute 未命中 | 0.094 | 0.066 | 0.194 | 0.158 | +0.157 |
+| pre-execute 命中（warn） | 0.100 | 0.132 | 0.226 | 0.185 | +0.184 |
+| pre-execute 命中（block） | 0.477 | 0.782 | 0.803 | 0.654 | +0.653 |
+| post-execute `command_failed` | 1.731 | 1.634 | 2.046 | 1.469 | +1.467 |
+| post-execute `file_missing` | 1.410 | 1.165 | 1.827 | 1.619 | +1.617 |
+| post-execute `apply_patch` / 文件 | 1.806 | 1.806 | 1.188 | 1.572 | +1.570 |
+| `fs/observed` dispatch | 0.003 | 0.004 | 0.004 | 0.005 | +0.004 |
+| `fs/observed` drained 扫描 | 0.043 | 0.074 | 0.065 | 0.049 | +0.046 |
+
+**JSONL**
+
+| 路径 | 0 | 100 | 1,000 | 10,000 | net @10k |
+|---|---:|---:|---:|---:|---:|
+| pre-execute 未命中 | 0.038 | 0.029 | 0.022 | 0.037 | +0.035 |
+| pre-execute 命中（warn） | 0.065 | 0.053 | 0.034 | 0.059 | +0.057 |
+| pre-execute 命中（block） | 0.108 | 0.082 | 0.108 | 0.122 | +0.121 |
+| post-execute `command_failed` | 0.255 | 0.100 | 0.265 | 0.236 | +0.235 |
+| post-execute `file_missing` | 0.278 | 0.255 | 0.162 | 0.147 | +0.145 |
+| post-execute `apply_patch` / 文件 | 0.170 | 0.262 | 0.324 | 0.243 | +0.241 |
+| `fs/observed` dispatch | 0.003 | 0.003 | 0.003 | 0.002 | +0.000 |
+| `fs/observed` drained 扫描 | 0.034 | 0.033 | 0.047 | 0.042 | +0.039 |
+
+0.5.0 的查询形状修复后，10,000 事实时点查与记账的 p95 在 SQLite 上低于 2ms、JSONL 上低于 0.3ms；`fs/observed` drained 失效为 **SQLite 0.049ms / JSONL 0.042ms**，此前为 204ms / 80ms。drained 成本现在取决于“见证路径与本次观察匹配的事实数”，而非账本总规模。apply 对 `fs/observed` 是 fire-and-forget：dispatch 行是同步成本，drained 行是后台完成成本。SQLite 记账长尾仍可见（p99 8.6–10.1ms，max 约 37ms）；first-record（N=200）在 10,000 事实时为 SQLite 1.1–1.6ms、JSONL 0.07–0.11ms。完整方法、修前数字与 caveat 见 [RETRY-CONTRACT.md](RETRY-CONTRACT.md)。原始结果本地保存在 `benchmark/latency/results/`；[`benchmark/latency/run-matrix.sh`](benchmark/latency/run-matrix.sh) 可复跑。
 
 ## 显式命令依赖
 

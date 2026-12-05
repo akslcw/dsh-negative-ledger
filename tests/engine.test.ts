@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { NegativeLedger, fingerprintKey, normalizeCommandLine } from '../src/engine.ts'
-import type { AttemptContext, NegativeFactInput, PreconditionEvidence, QueryVerdict, RetryCondition } from '../src/types.ts'
+import type { AttemptContext, Fingerprint, NegativeFactInput, PreconditionEvidence, QueryVerdict, RetryCondition } from '../src/types.ts'
 
 function tempDir(): string {
   return mkdtempSync(join(tmpdir(), 'negledger-'))
@@ -478,4 +478,53 @@ describe('file-state witnesses', () => {
     assert.equal(fact.evidence[0]?.role, 'outcome')
     rmSync(ledger.dir, { recursive: true, force: true })
   })
+
+describe('supersede index', () => {
+  it('marks only older ids under the same fingerprint key, matching a full scan', () => {
+    const dir = tempDir()
+    const fingerprint = { kind: 'file_missing', path: '/repo/dup.txt', cwd: '/repo' } as const
+    const evidence = [{ role: 'outcome', kind: 'error-code', code: 'FS_NOT_FOUND' }] as const
+    const lines = [
+      { id: 'old', claim: 'old', at: '2026-01-01T00:00:00.000Z' },
+      { id: 'middle', claim: 'middle', at: '2026-01-02T00:00:00.000Z' },
+      { id: 'latest', claim: 'latest', at: '2026-01-03T00:00:00.000Z' },
+    ]
+    const raw = [
+      ...lines.map(line => ({
+        v: 1,
+        fact: {
+          id: line.id, kind: 'file_missing', fingerprint, claim: line.claim,
+          evidence: [...evidence], status: 'active',
+          createdAt: line.at, updatedAt: line.at,
+        },
+      })),
+      {
+        v: 1,
+        fact: {
+          id: 'other', kind: 'file_missing',
+          fingerprint: { kind: 'file_missing', path: '/repo/other.txt', cwd: '/repo' },
+          claim: 'other', evidence: [...evidence], status: 'active',
+          createdAt: '2026-01-04T00:00:00.000Z', updatedAt: '2026-01-04T00:00:00.000Z',
+        },
+      },
+    ]
+    writeFileSync(join(dir, 'ledger.jsonl'), `${raw.map(line => JSON.stringify(line)).join('\n')}\n`)
+    const ledger = new NegativeLedger({ dir })
+    const statuses = new Map(ledger.facts().map(fact => [fact.id, fact.status]))
+    // Reference: the latest line per fingerprint key wins; all older ids are
+    // superseded, and a different key is untouched.
+    const latest = new Map<string, string>()
+    for (const line of raw) latest.set(fingerprintKey(line.fact.fingerprint as Fingerprint), line.fact.id)
+    const expected = new Map(raw.map(line => [
+      line.fact.id,
+      latest.get(fingerprintKey(line.fact.fingerprint as Fingerprint)) === line.fact.id ? 'active' : 'superseded',
+    ]))
+    assert.deepEqual(statuses, expected)
+    assert.deepEqual(Object.fromEntries(statuses), {
+      old: 'superseded', middle: 'superseded', latest: 'active', other: 'active',
+    })
+    rmSync(dir, { recursive: true, force: true })
+  })
+})
+
 })

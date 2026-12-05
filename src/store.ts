@@ -98,6 +98,8 @@ export interface ImportReport {
 export interface LedgerStore {
   getFact(scope: string, kind: FactKind, fingerprint: string): Promise<StoreFact | undefined>
   queryFacts(filter?: { scope?: string }): Promise<StoreFact[]>
+  /** Candidates whose precondition witness keys intersect `keys` (invalidation scan). */
+  queryFactsByPreconditionWitnesses(keys: readonly string[]): Promise<StoreFact[]>
   commitAttemptDecision(request: AttemptDecisionRequest): Promise<AttemptDecisionResult>
   recordFact(input: FactInput, meta: OperationMeta): Promise<StoreFact>
   transitionFacts(batch: FactTransitionItem[], meta: OperationMeta): Promise<StoreFact[]>

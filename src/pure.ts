@@ -47,7 +47,7 @@ export function normalizeFingerprint(fingerprint: Fingerprint): Fingerprint {
   return fingerprint
 }
 
-function witnessKey(witness: PreconditionEvidence): string {
+export function witnessKey(witness: PreconditionEvidence): string {
   switch (witness.kind) {
     case 'directory-listing':
     case 'file-content':

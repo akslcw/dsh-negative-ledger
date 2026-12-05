@@ -62,6 +62,7 @@ import {
   mismatchedWitnessKinds,
   normalizeFingerprint,
   retryVerdict,
+  witnessKey,
 } from './pure.ts'
 
 export { fingerprintKey, normalizeCommandLine } from './pure.ts'
@@ -72,6 +73,12 @@ export class NegativeLedger {
   #facts = new Map<string, NegativeFact>()
   #byFingerprint = new Map<string, string>()
   #savings = new Map<string, Savings>()
+  /** All ids ever recorded for a fingerprint key; the latest is `#byFingerprint`. */
+  #idsByFingerprint = new Map<string, Set<string>>()
+  /** Precondition witness key -> fact ids; candidate index for fs/observed invalidation. */
+  #preconditionIds = new Map<string, Set<string>>()
+  /** Fact id -> its current precondition witness keys (for reindexing on evidence updates). */
+  #preconditionKeysByFact = new Map<string, Set<string>>()
 
   constructor(options: LedgerOptions = {}) {
     this.dir = options.dir ?? join(process.cwd(), '.ledger')
@@ -106,6 +113,7 @@ export class NegativeLedger {
         throw new Error(`ledger line ${index + 1} carries neither a fact nor a hit: ${this.#file}`)
       }
     }
+    this.#rebuildIndexes()
     this.#deriveSuperseded()
     // Hits fold only onto facts that exist after the complete fold; a hit
     // referencing an unknown fact id is corrupt data and stays uncounted.
@@ -114,12 +122,55 @@ export class NegativeLedger {
     }
   }
 
+  #rebuildIndexes(): void {
+    this.#idsByFingerprint.clear()
+    this.#preconditionIds.clear()
+    this.#preconditionKeysByFact.clear()
+    for (const fact of this.#facts.values()) {
+      const key = fingerprintKey(fact.fingerprint)
+      const ids = this.#idsByFingerprint.get(key) ?? new Set<string>()
+      ids.add(fact.id)
+      this.#idsByFingerprint.set(key, ids)
+      this.#indexPreconditions(fact.id, fact.evidence)
+    }
+  }
+
+  #indexPreconditions(factId: string, evidence: NegativeFact['evidence']): void {
+    const previous = this.#preconditionKeysByFact.get(factId)
+    if (previous !== undefined) {
+      for (const key of previous) {
+        const ids = this.#preconditionIds.get(key)
+        if (ids === undefined) continue
+        ids.delete(factId)
+        if (ids.size === 0) this.#preconditionIds.delete(key)
+      }
+    }
+    const keys = new Set<string>()
+    for (const witness of evidence) {
+      if (witness.role !== 'precondition') continue
+      const key = witnessKey(witness)
+      keys.add(key)
+      const ids = this.#preconditionIds.get(key) ?? new Set<string>()
+      ids.add(factId)
+      this.#preconditionIds.set(key, ids)
+    }
+    if (keys.size === 0) this.#preconditionKeysByFact.delete(factId)
+    else this.#preconditionKeysByFact.set(factId, keys)
+  }
+
   /** Older facts sharing a newer record's fingerprint are superseded. */
   #deriveSuperseded(): void {
-    for (const fact of this.#facts.values()) {
-      const latestId = this.#byFingerprint.get(fingerprintKey(fact.fingerprint))
-      if (latestId !== fact.id && fact.status !== 'superseded') {
-        this.#facts.set(fact.id, { ...fact, status: 'superseded' })
+    for (const key of this.#idsByFingerprint.keys()) this.#deriveSupersededForKey(key)
+  }
+
+  /** Only the ids under one fingerprint key can be superseded by a new fact. */
+  #deriveSupersededForKey(key: string): void {
+    const latestId = this.#byFingerprint.get(key)
+    for (const id of this.#idsByFingerprint.get(key) ?? []) {
+      if (id === latestId) continue
+      const fact = this.#facts.get(id)
+      if (fact !== undefined && fact.status !== 'superseded') {
+        this.#facts.set(id, { ...fact, status: 'superseded' })
       }
     }
   }
@@ -195,6 +246,7 @@ export class NegativeLedger {
       delete updated.lastTransition
       this.#append(updated)
       this.#facts.set(updated.id, updated)
+      this.#indexPreconditions(updated.id, updated.evidence)
       return this.#exposed(updated)
     }
     const now = new Date().toISOString()
@@ -210,7 +262,11 @@ export class NegativeLedger {
     this.#append(fact)
     this.#facts.set(fact.id, fact)
     this.#byFingerprint.set(key, fact.id)
-    this.#deriveSuperseded()
+    const ids = this.#idsByFingerprint.get(key) ?? new Set<string>()
+    ids.add(fact.id)
+    this.#idsByFingerprint.set(key, ids)
+    this.#indexPreconditions(fact.id, fact.evidence)
+    this.#deriveSupersededForKey(key)
     return this.#exposed(fact)
   }
 
@@ -305,6 +361,19 @@ export class NegativeLedger {
       callsDenied += savings.callsDenied
     }
     return { factsHit, duplicateFailuresObserved, warningsEmitted, callsDenied }
+  }
+
+  /** Candidates whose precondition witness keys intersect `keys`, in createdAt order. */
+  factsByPreconditionWitnesses(keys: readonly string[]): NegativeFact[] {
+    const ids = new Set<string>()
+    for (const key of keys) {
+      for (const id of this.#preconditionIds.get(key) ?? []) ids.add(id)
+    }
+    return [...ids]
+      .map(id => this.#facts.get(id))
+      .filter((fact): fact is NegativeFact => fact !== undefined)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .map(fact => this.#exposed(fact))
   }
 
   /** Current derived view: latest line per id, superseded derived, savings merged. */

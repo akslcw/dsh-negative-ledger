@@ -225,6 +225,116 @@ only the spelling/scope convention is common.
 precheck key requires both. `FS_SAME_TARGET` is a whole-operation semantic and
 falls back to the whole patch.
 
+## Latency and query shape (0.5.0)
+
+`benchmark/latency` is an in-process microbenchmark, separate from the formal
+model-in-the-loop protocol in `benchmark/PROTOCOL.md`. It never calls a model
+and changes no plugin behavior. The synthetic ledger mixes `command_failed`,
+`file_missing`, and per-file `apply_patch` facts 1:1:1; hit/repeat/invalidation
+cells add one target fact. Each cell uses N=1000, 200 warmup iterations, two
+independent runs, a fresh ledger copy, a separate warmup copy, and nearest-rank
+p50/p95/p99/max. `mode: off` is the control. Machine: ASUS ROG Strix G614JV,
+i7-13650HX (14C/20T), 15 GiB, Linux 7.3.6-11-omarchy, btrfs, Node 26.14.0,
+better-sqlite3 13.0.3, powersave governor. Run 1 is shown; all raw cells and
+samples are in the local (gitignored) `benchmark/latency/results/`.
+
+Measured paths:
+
+- `pre-execute miss`, `pre-execute hit (warn)`, `pre-execute hit (block)`.
+- `post-execute` steady-state repeat for `command_failed`, `file_missing`, and
+  per-file `apply_patch`.
+- `fs/observed dispatch` (synchronous cache update + enqueue) and
+  `fs/observed drained` (await the invalidation pass).
+- First-record diagnostics (N=200) and direct store reads/writes.
+
+### 10,000-fact distribution
+
+| path | SQLite p50 / p95 / p99 / max | JSONL p50 / p95 / p99 / max |
+|---|---|---|
+| pre-execute miss | 0.059 / 0.158 / 0.293 / 0.623 | 0.008 / 0.037 / 0.155 / 0.224 |
+| pre-execute hit (warn) | 0.067 / 0.185 / 0.326 / 0.497 | 0.020 / 0.059 / 0.246 / 0.373 |
+| pre-execute hit (block) | 0.272 / 0.654 / 1.359 / 16.510 | 0.047 / 0.122 / 0.421 / 0.699 |
+| post-execute `command_failed` | 0.560 / 1.469 / 10.075 / 16.588 | 0.085 / 0.236 / 0.553 / 0.949 |
+| post-execute `file_missing` | 0.568 / 1.619 / 8.573 / 37.457 | 0.055 / 0.147 / 0.516 / 0.683 |
+| post-execute `apply_patch` / file | 0.633 / 1.572 / 9.140 / 29.805 | 0.057 / 0.243 / 0.389 / 1.002 |
+| `fs/observed` dispatch | 0.001 / 0.005 / 0.025 / 0.130 | 0.001 / 0.002 / 0.018 / 0.027 |
+| `fs/observed` drained | 0.012 / 0.049 / 0.200 / 0.467 | 0.017 / 0.042 / 0.204 / 0.317 |
+
+The full p95 matrix and net-of-control numbers are in the top-level READMEs.
+
+### Before and after
+
+The 0.5.0 release fixed three defects found by the measurement:
+
+| metric | before | after |
+|---|---:|---:|
+| SQLite 10k `fs/observed` drained p95 | 203.997ms (10x100 chunks) | **0.049ms** (single process) |
+| SQLite 10k `fs/observed` dispatch p95 | 0.015ms | **0.005ms** |
+| JSONL 10k `fs/observed` drained p95 | 80.402ms | **0.042ms** |
+| JSONL 10k `fs/observed` dispatch p95 | 0.016ms | **0.002ms** |
+| JSONL 10k `store-record` p95 | 17.210ms | **0.035ms** |
+| JSONL 10k first-record command/file/patch p95 | 11.262 / 11.521 / 17.703ms | **0.112 / 0.096 / 0.068ms** |
+| SQLite `queryFacts` RSS growth, 10k facts / 200 queries | ~7.8GB (0.4GB -> 7.8GB) | **70.7MB** (limit 100MB) |
+| SQLite 10k invalidation execution | 10 chunks | **1 process, N=1000** |
+
+The pre-fix SQLite 10k cell could not complete in one process; its 203.997ms p95
+is the merged 10x100 distribution. The post-fix cell is a single process with
+the same N=1000 workload. No samples were dropped in either case.
+
+### What was fixed
+
+1. **SQLite `queryFacts()` native memory.** `#storeFact()` prepared a lease
+   query once per fact, so a 10k-fact query created 10k statements; 200 queries
+   grew RSS to 7.8GB and SIGKILLed the benchmark. Fact queries now join
+   `retry_leases` once and the fact reader only consumes columns from the row.
+   The RSS probe is `benchmark/latency/memory-check.ts` (run it with
+   `--expose-gc`); 400 queries plateau at ~73MB.
+
+2. **Full-table invalidation scan.** Every `fs/observed` called
+   `queryFacts()` and scanned the whole ledger. SQLite migration v2 adds the
+   `fact_preconditions(fact_id, witness_key)` index; JSONL keeps an in-memory
+   witness-key index. `observeFs` now asks only for facts whose precondition
+   witness key intersects the current observations. The index is maintained on
+   record/update, failed lease settlement, JSONL import, and backfilled on
+   upgrade. Witness keys do not include scope, so the candidate query spans
+   scopes exactly as the old full scan did.
+
+3. **JSONL `#deriveSuperseded()` full scan.** Every new fact scanned all
+   facts. The engine now indexes ids by fingerprint key and derives supersession
+   only for the new fact's key; load rebuilds the same index. The result is
+   checked against a full-scan reference in tests.
+
+### Semantics
+
+No verdict, evidence, TTL, lease, or supersede rule changed. Candidate selection
+is a superset filter; the existing `mismatchedWitnessKinds` hash comparison still
+decides staleness. Differential tests run the candidate path against a store
+wrapper that forces the old full scan, on both backends, with mixed kinds,
+paths and scopes; the stale sets and the resulting statuses are identical.
+Index-maintenance tests cover evidence updates, failed lease settlement, v0
+import, and v1 -> v2 migration backfill. The 274-test suite has no failures.
+
+### Repeat differences and caveats
+
+Run 2 matched run 1 for the fixed paths: SQLite 10k drained 0.049 -> 0.055ms,
+JSONL 0.042 -> 0.038ms; dispatch 0.005 -> 0.004ms and 0.002 -> 0.002ms. Point
+checks and post-execute recording stayed in the same range; sub-millisecond
+cells vary with powersave/GC, and SQLite post-execute p99/max still show
+fsync/GC tails (p99 8.6-10.1ms, max up to ~37ms at 10k).
+
+- `dispatch` is the synchronous `fs/observed` cost; the apply wrapper does not
+  await it. `drained` is the background invalidation completion and is not on
+  the tool-call critical path, but it still consumes event-loop/DB work.
+- Drained cost now scales with the number of facts matching the observed
+  witness, not total ledger size. A pathological ledger with many facts sharing
+  one witness path would still grow with that candidate set.
+- First-record is N=200, one-time per new key, and not part of the p95 matrix.
+- The benchmark uses a synthetic mixed ledger and `mode: off`/no-op controls,
+  not a complete DSH host tool invocation; the net numbers are plugin overhead,
+  not whole-tool latency. No token-savings claim is made.
+- The benchmark is machine-specific (btrfs, powersave); rerun with
+  `benchmark/latency/run-matrix.sh` on the target machine.
+
 ## Notification policy
 
 - Messages distinguish absent preconditions, incomplete current evidence,
@@ -260,6 +370,12 @@ The new contract cases run against both stores, use controlled time, and cover
 unknown/matching/changed evidence, unrelated changes, notification intervals,
 changed errors, session separation, successful retries, and result integrity.
 Storage tests cover suppressed counts, persistence, reconciliation and import.
+
+For the 0.5.0 latency release, the gate additionally ran `npm run demo`,
+`npm run pack-test`, the real-DSH smoke (37 assertions), the RSS probe, and the
+full single-process latency matrix twice. The suite is 274/274 with typecheck,
+build, and smoke passing. Raw latency results are local and gitignored; the
+reproducible command is `benchmark/latency/run-matrix.sh`.
 
 No new online A/B run is claimed here. Historical formal results describe the
 old version and must not be reused as results for this candidate. For P3,

@@ -14,9 +14,9 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { normalizeFingerprint } from './pure.ts'
+import { normalizeFingerprint, witnessKey } from './pure.ts'
 import { openDatabase } from './sqlite-driver.ts'
-import type { SqliteDatabase } from './sqlite-driver.ts'
+import type { SqliteDatabase, SqliteStatement } from './sqlite-driver.ts'
 import type {
   Evidence,
   Fingerprint,
@@ -168,12 +168,45 @@ const MIGRATIONS: Migration[] = [
       db.exec(SCHEMA_DDL)
     },
   },
+  {
+    version: 2,
+    up(db) {
+      db.exec(`
+CREATE TABLE fact_preconditions (
+  fact_id     TEXT NOT NULL REFERENCES facts(id),
+  witness_key TEXT NOT NULL,
+  PRIMARY KEY (fact_id, witness_key)
+);
+CREATE INDEX idx_fact_preconditions_key ON fact_preconditions (witness_key);
+INSERT OR IGNORE INTO fact_preconditions (fact_id, witness_key)
+SELECT f.id,
+  CASE json_extract(value, '$.kind')
+    WHEN 'file-state' THEN 'file-state:' || json_extract(value, '$.path')
+    WHEN 'file-content' THEN 'file-content:' || json_extract(value, '$.path')
+    WHEN 'directory-listing' THEN 'directory-listing:' || json_extract(value, '$.path')
+    WHEN 'env-state' THEN 'env-state:' || json_extract(value, '$.key')
+    WHEN 'repo-state' THEN 'repo-state:' || json_extract(value, '$.root')
+  END
+FROM facts f, json_each(f.evidence)
+WHERE json_extract(value, '$.role') = 'precondition'
+  AND json_extract(value, '$.kind') IN ('file-state','file-content','directory-listing','env-state','repo-state')
+  AND (
+    json_extract(value, '$.path') IS NOT NULL OR
+    json_extract(value, '$.key') IS NOT NULL OR
+    json_extract(value, '$.root') IS NOT NULL
+  );
+`)
+    },
+  },
 ]
 
 export class SqliteLedgerStore implements LedgerStore {
   readonly dir: string
   readonly #file: string
   readonly #db: SqliteDatabase
+  readonly #deletePreconditions: SqliteStatement
+  readonly #insertPrecondition: SqliteStatement
+  readonly #candidateFacts: SqliteStatement
 
   constructor(options: SqliteLedgerStoreOptions = {}) {
     this.dir = options.dir ?? join(process.cwd(), '.ledger')
@@ -184,6 +217,33 @@ export class SqliteLedgerStore implements LedgerStore {
     this.#db.exec('PRAGMA busy_timeout = 100')
     this.#db.exec('PRAGMA foreign_keys = ON')
     this.#migrate()
+    this.#deletePreconditions = this.#db.prepare(`DELETE FROM fact_preconditions WHERE fact_id = ?`)
+    this.#insertPrecondition = this.#db.prepare(
+      `INSERT OR IGNORE INTO fact_preconditions (fact_id, witness_key) VALUES (?, ?)`,
+    )
+    this.#candidateFacts = this.#db.prepare(
+      `SELECT DISTINCT f.*, c.duplicate_failures_observed, c.warnings_emitted, c.calls_denied,
+              l.lease_id AS lease_id, l.owner AS lease_owner, l.expires_at AS lease_expires_at
+       FROM fact_preconditions p
+       JOIN facts f ON f.id = p.fact_id
+       LEFT JOIN counters c ON c.fact_id = f.id
+       LEFT JOIN retry_leases l ON l.fact_id = f.id AND l.outcome IS NULL
+       WHERE f.is_current = 1 AND p.witness_key IN (SELECT value FROM json_each(?))
+       ORDER BY f.created_at`,
+    )
+  }
+
+  #syncPreconditions(factId: string, evidence: Evidence[]): void {
+    this.#deletePreconditions.run(factId)
+    if (!Array.isArray(evidence)) return
+    const seen = new Set<string>()
+    for (const witness of evidence) {
+      if (witness.role !== 'precondition') continue
+      const key = witnessKey(witness)
+      if (typeof key !== 'string' || seen.has(key)) continue
+      seen.add(key)
+      this.#insertPrecondition.run(factId, key)
+    }
   }
 
   #migrate(): void {
@@ -273,13 +333,15 @@ export class SqliteLedgerStore implements LedgerStore {
 
   #storeFact(row: Record<string, unknown>): StoreFact {
     const fact = this.#rowToFact(row)
-    const lease = this.#db.prepare(
-      `SELECT lease_id, owner, expires_at FROM retry_leases WHERE fact_id = ? AND outcome IS NULL`,
-    ).get(fact.id) as { lease_id: string; owner: string; expires_at: string } | undefined
+    // The lease columns come from the same query as the fact; queryFacts()
+    // must not prepare a statement per fact.
+    const lease = typeof row.lease_id === 'string'
+      ? { leaseId: row.lease_id, owner: String(row.lease_owner), expiresAt: String(row.lease_expires_at) }
+      : undefined
     return {
       fact,
       revision: Number(row.revision),
-      ...(lease !== undefined ? { lease: { leaseId: lease.lease_id, owner: lease.owner, expiresAt: lease.expires_at } } : {}),
+      ...(lease !== undefined ? { lease } : {}),
     }
   }
 
@@ -399,8 +461,10 @@ export class SqliteLedgerStore implements LedgerStore {
 
   async getFact(scope: string, kind: FactInput['kind'], fingerprint: string): Promise<StoreFact | undefined> {
     const row = this.#db.prepare(
-      `SELECT f.*, c.duplicate_failures_observed, c.warnings_emitted, c.calls_denied
+      `SELECT f.*, c.duplicate_failures_observed, c.warnings_emitted, c.calls_denied,
+              l.lease_id AS lease_id, l.owner AS lease_owner, l.expires_at AS lease_expires_at
        FROM facts f LEFT JOIN counters c ON c.fact_id = f.id
+       LEFT JOIN retry_leases l ON l.fact_id = f.id AND l.outcome IS NULL
        WHERE f.scope = ? AND f.kind = ? AND f.fingerprint = ? AND f.is_current = 1`,
     ).get(scope, kind, fingerprint)
     return row === undefined ? undefined : this.#storeFact(row)
@@ -409,15 +473,26 @@ export class SqliteLedgerStore implements LedgerStore {
   async queryFacts(filter?: { scope?: string }): Promise<StoreFact[]> {
     const rows = filter?.scope === undefined
       ? this.#db.prepare(
-        `SELECT f.*, c.duplicate_failures_observed, c.warnings_emitted, c.calls_denied
+        `SELECT f.*, c.duplicate_failures_observed, c.warnings_emitted, c.calls_denied,
+                l.lease_id AS lease_id, l.owner AS lease_owner, l.expires_at AS lease_expires_at
          FROM facts f LEFT JOIN counters c ON c.fact_id = f.id
+         LEFT JOIN retry_leases l ON l.fact_id = f.id AND l.outcome IS NULL
          WHERE f.is_current = 1 ORDER BY f.created_at`,
       ).all()
       : this.#db.prepare(
-        `SELECT f.*, c.duplicate_failures_observed, c.warnings_emitted, c.calls_denied
+        `SELECT f.*, c.duplicate_failures_observed, c.warnings_emitted, c.calls_denied,
+                l.lease_id AS lease_id, l.owner AS lease_owner, l.expires_at AS lease_expires_at
          FROM facts f LEFT JOIN counters c ON c.fact_id = f.id
+         LEFT JOIN retry_leases l ON l.fact_id = f.id AND l.outcome IS NULL
          WHERE f.is_current = 1 AND f.scope = ? ORDER BY f.created_at`,
       ).all(filter.scope)
+    return rows.map(row => this.#storeFact(row))
+  }
+
+  async queryFactsByPreconditionWitnesses(keys: readonly string[]): Promise<StoreFact[]> {
+    if (keys.length === 0) return []
+    const unique = [...new Set(keys)]
+    const rows = this.#candidateFacts.all(JSON.stringify(unique))
     return rows.map(row => this.#storeFact(row))
   }
 
@@ -459,8 +534,11 @@ export class SqliteLedgerStore implements LedgerStore {
           ).get(current.id, meta.toolCallId)
           if (prior !== undefined) {
             const row = this.#db.prepare(
-              `SELECT f.*, c.duplicate_failures_observed, c.warnings_emitted, c.calls_denied
-               FROM facts f LEFT JOIN counters c ON c.fact_id = f.id WHERE f.id = ?`,
+              `SELECT f.*, c.duplicate_failures_observed, c.warnings_emitted, c.calls_denied,
+                      l.lease_id AS lease_id, l.owner AS lease_owner, l.expires_at AS lease_expires_at
+               FROM facts f LEFT JOIN counters c ON c.fact_id = f.id
+               LEFT JOIN retry_leases l ON l.fact_id = f.id AND l.outcome IS NULL
+               WHERE f.id = ?`,
             ).get(current.id)!
             const storeFact = this.#storeFact(row)
             this.#db.prepare(`INSERT INTO operations (operation_id, request_hash, result_json, created_at) VALUES (?, ?, ?, ?)`)
@@ -475,6 +553,7 @@ export class SqliteLedgerStore implements LedgerStore {
           `UPDATE facts SET claim = ?, evidence = ?, retry_condition = ?, status = 'active',
              revision = revision + 1, updated_at = ?, last_transition = NULL WHERE id = ?`,
         ).run(input.claim, JSON.stringify(input.evidence), input.retryCondition === undefined ? null : JSON.stringify(input.retryCondition), at, factId)
+        this.#syncPreconditions(factId, input.evidence)
         return {
           fact: this.#rowToFact({
             ...this.#db.prepare(`SELECT * FROM facts WHERE id = ?`).get(factId)!,
@@ -512,6 +591,7 @@ export class SqliteLedgerStore implements LedgerStore {
             savings: ZERO_SAVINGS,
           }
           if (input.retryCondition !== undefined) fact.retryCondition = input.retryCondition
+          this.#syncPreconditions(id, input.evidence)
           eventKind = 'fact_recorded'
         } catch (error) {
           // A sibling process won the first-insert race for this key: the
@@ -656,8 +736,11 @@ export class SqliteLedgerStore implements LedgerStore {
           })
         }
         const refreshed = this.#db.prepare(
-          `SELECT f.*, c.duplicate_failures_observed, c.warnings_emitted, c.calls_denied
-           FROM facts f LEFT JOIN counters c ON c.fact_id = f.id WHERE f.id = ?`,
+          `SELECT f.*, c.duplicate_failures_observed, c.warnings_emitted, c.calls_denied,
+                  l.lease_id AS lease_id, l.owner AS lease_owner, l.expires_at AS lease_expires_at
+           FROM facts f LEFT JOIN counters c ON c.fact_id = f.id
+           LEFT JOIN retry_leases l ON l.fact_id = f.id AND l.outcome IS NULL
+           WHERE f.id = ?`,
         ).get(item.id)!
         updated.push(this.#storeFact(refreshed))
       }
@@ -716,6 +799,7 @@ export class SqliteLedgerStore implements LedgerStore {
         ).run(request.fact.claim, JSON.stringify(request.fact.evidence),
           request.fact.retryCondition === undefined ? null : JSON.stringify(request.fact.retryCondition),
           at, String(lease.fact_id))
+        this.#syncPreconditions(String(lease.fact_id), request.fact.evidence)
       }
       this.#insertEvent({
         operationId: request.meta.operationId, operationKind: 'retry_settle', kind: 'retry_settled',
@@ -823,6 +907,7 @@ export class SqliteLedgerStore implements LedgerStore {
               stored.retryCondition === undefined ? null : JSON.stringify(stored.retryCondition),
               String(stored.status ?? 'active'), String(stored.createdAt ?? at), at,
               stored.lastTransition === undefined ? null : JSON.stringify(stored.lastTransition))
+            this.#syncPreconditions(id, (stored.evidence ?? []) as Evidence[])
             keyCurrentId.set(key, id)
             report.facts += 1
           } else {
@@ -833,6 +918,7 @@ export class SqliteLedgerStore implements LedgerStore {
               stored.retryCondition === undefined ? null : JSON.stringify(stored.retryCondition),
               String(stored.status ?? 'active'), at,
               stored.lastTransition === undefined ? null : JSON.stringify(stored.lastTransition), id)
+            this.#syncPreconditions(id, (stored.evidence ?? []) as Evidence[])
             report.foldedVersions += 1
           }
           this.#db.prepare(

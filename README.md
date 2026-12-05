@@ -74,7 +74,7 @@ Two store backends sit behind one `LedgerStore` seam: the default transactional 
 
 ## DSH integration
 
-Compatibility: tested with `@deepseek-ai/dsh-tools` `0.1.1-rc.2`. The package declares `>=0.1.1-rc.2 <0.2.0` as an optional peer range, so it documents the supported DSH event surface without installing a second DSH runtime.
+Compatibility: tested with `@deepseek-ai/dsh-tools` `0.2.2-rc.5`. The package declares `>=0.1.1-rc.2 <0.3.0` as an optional peer range, so it documents the supported DSH event surface without installing a second DSH runtime.
 
 The bundle layer shipped in the package is exactly:
 
@@ -134,6 +134,42 @@ Without configured dependencies and a complete fresh pre-dispatch observation sn
 `warningRepeatAfterMs` defaults to `60000`; `0` disables suppression for text-only evaluation. Repeated advisories are limited per policy instance, session, and fact. Changed failure evidence, interval expiry, or an allowed verification permits another warning. The in-memory cache holds at most 256 entries per session; sessions remain independent and denial reasons are always returned.
 
 Warnings no longer carry cumulative totals; use CLI `stats`. Suppressed repeats still increment `duplicateFailuresObserved`, while only attached repeat advisories increment `warningsEmitted`. No online cost improvement is claimed. See the development [retry contract](RETRY-CONTRACT.md) for validation and the P2 boundary.
+
+## Latency and overhead (measured)
+
+The policy makes no model calls and no network requests; its online cost is local ledger work. `benchmark/latency` measures the in-process paths with `process.hrtime.bigint()` on a synthetic mixed ledger (1/3 `command_failed`, 1/3 `file_missing`, 1/3 per-file `apply_patch`). Each cell uses N=1000, 200 warmup iterations, two independent runs, a fresh ledger copy, and a separate warmup copy; percentiles are nearest-rank. `mode: off` is the control.
+
+Machine: ASUS ROG Strix G614JV, Intel Core i7-13650HX (14C/20T), 15 GiB, Linux 7.3.6-11-omarchy, btrfs, Node 26.14.0, better-sqlite3 13.0.3, powersave governor. This is an in-process microbenchmark, not the model-in-the-loop protocol in [`benchmark/PROTOCOL.md`](benchmark/PROTOCOL.md).
+
+p95 in milliseconds (run 1). The scale is unrelated seed facts; hit/repeat/invalidation cells add one target fact. `net @10k` is p95 at 10,000 facts minus the `mode: off` p95.
+
+**SQLite**
+
+| path | 0 | 100 | 1,000 | 10,000 | net @10k |
+|---|---:|---:|---:|---:|---:|
+| pre-execute miss | 0.094 | 0.066 | 0.194 | 0.158 | +0.157 |
+| pre-execute hit (warn) | 0.100 | 0.132 | 0.226 | 0.185 | +0.184 |
+| pre-execute hit (block) | 0.477 | 0.782 | 0.803 | 0.654 | +0.653 |
+| post-execute `command_failed` | 1.731 | 1.634 | 2.046 | 1.469 | +1.467 |
+| post-execute `file_missing` | 1.410 | 1.165 | 1.827 | 1.619 | +1.617 |
+| post-execute `apply_patch` / file | 1.806 | 1.806 | 1.188 | 1.572 | +1.570 |
+| `fs/observed` dispatch | 0.003 | 0.004 | 0.004 | 0.005 | +0.004 |
+| `fs/observed` drained scan | 0.043 | 0.074 | 0.065 | 0.049 | +0.046 |
+
+**JSONL**
+
+| path | 0 | 100 | 1,000 | 10,000 | net @10k |
+|---|---:|---:|---:|---:|---:|
+| pre-execute miss | 0.038 | 0.029 | 0.022 | 0.037 | +0.035 |
+| pre-execute hit (warn) | 0.065 | 0.053 | 0.034 | 0.059 | +0.057 |
+| pre-execute hit (block) | 0.108 | 0.082 | 0.108 | 0.122 | +0.121 |
+| post-execute `command_failed` | 0.255 | 0.100 | 0.265 | 0.236 | +0.235 |
+| post-execute `file_missing` | 0.278 | 0.255 | 0.162 | 0.147 | +0.145 |
+| post-execute `apply_patch` / file | 0.170 | 0.262 | 0.324 | 0.243 | +0.241 |
+| `fs/observed` dispatch | 0.003 | 0.003 | 0.003 | 0.002 | +0.000 |
+| `fs/observed` drained scan | 0.034 | 0.033 | 0.047 | 0.042 | +0.039 |
+
+After the 0.5.0 query-shape fixes, point checks and post-execute recording are sub-2ms p95 at 10,000 facts (SQLite) and sub-0.3ms (JSONL); `fs/observed` drained invalidation is **0.049ms SQLite / 0.042ms JSONL**, down from 204ms / 80ms. Drained cost now follows the number of facts whose witness matches the observation, not the total ledger size. The apply wrapper fires `fs/observed` without awaiting it: the dispatch row is the synchronous cost, and the drained row is the background completion. SQLite post-execute tails remain visible (p99 8.6–10.1ms, max up to ~37ms); first-record keys (N=200) are 1.1–1.6ms SQLite and 0.07–0.11ms JSONL at 10,000 facts. See [RETRY-CONTRACT.md](RETRY-CONTRACT.md) for the full method, pre-fix numbers and caveats. Raw results are local under `benchmark/latency/results/`; [`benchmark/latency/run-matrix.sh`](benchmark/latency/run-matrix.sh) regenerates the matrix.
 
 ## Explicit command dependencies
 

@@ -57,7 +57,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { posix, win32 } from 'node:path'
-import { mismatchedWitnessKinds, retryVerdict } from './pure.ts'
+import { mismatchedWitnessKinds, retryVerdict, witnessKey } from './pure.ts'
 import { parsePatchOperations } from './patch-plan.ts'
 import type { PatchOperationPlan } from './patch-plan.ts'
 import { JsonlLedgerStore } from './store-jsonl.ts'
@@ -1840,11 +1840,17 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
       }
       if (mode === 'off') return
       await enqueue(async () => {
-        const entries = await store.queryFacts()
-        const batch: Parameters<LedgerStore['transitionFacts']>[0] = []
         // Command facts invalidate on fresh evidence only — the same rule their
         // queries use, so a pass and a query never disagree about staleness.
         const all = currentPreconditions()
+        // Only facts carrying a precondition witness for one of the current
+        // observations can be invalidated. Scope is not part of a witness key,
+        // so the candidate query deliberately spans scopes.
+        const candidateKeys = [...new Set(all.map(witness => witnessKey(witness)))]
+        const entries = candidateKeys.length === 0
+          ? []
+          : await store.queryFactsByPreconditionWitnesses(candidateKeys)
+        const batch: Parameters<LedgerStore['transitionFacts']>[0] = []
         let fresh: PreconditionEvidence[] | undefined
         for (const entry of entries) {
           if (entry.fact.status !== 'active') continue

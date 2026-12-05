@@ -83,6 +83,10 @@ export class JsonlLedgerStore implements LedgerStore {
     return facts.map(fact => this.#expose(fact))
   }
 
+  async queryFactsByPreconditionWitnesses(keys: readonly string[]): Promise<StoreFact[]> {
+    return this.#engine.factsByPreconditionWitnesses(keys).map(fact => this.#expose(fact))
+  }
+
   async commitAttemptDecision(request: AttemptDecisionRequest): Promise<AttemptDecisionResult> {
     // Degraded, non-atomic path (v0 is single-process); OperationMeta is
     // ignored — a documented known difference of this adapter.
