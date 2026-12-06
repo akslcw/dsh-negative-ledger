@@ -265,7 +265,7 @@ export function createMcpLedgerServer(config: HostAdapterConfig = {}): McpLedger
                 capabilities: { tools: {} },
                 serverInfo: {
                   name: 'dsh-negative-ledger',
-                  version: '1.0.0',
+                  version: '1.1.0',
                 },
               },
             }

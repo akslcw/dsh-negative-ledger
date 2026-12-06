@@ -240,7 +240,14 @@ v1 限制：无 URL 的命令（`gh api`、`aws`、自定义 SDK 包装）不记
 - **Adapter 契约 v1**（`@akslcw/dsh-negative-ledger/adapter`）：`createHostLedgerAdapter`，覆盖 pre-execute 决策、post-execute 观察、文件状态观察（含 `observePathWithStat`）、session/agent 身份稳定化与 Tier 1/2/3 降级分级。
 - **OpenCode**（`@akslcw/dsh-negative-ledger/opencode`，Tier 2）：`createOpenCodePlugin` / `registerOpenCodeHooks` 适配 OpenCode v2（`ctx.tool.hook("execute.before" / "execute.after")` + `file.edited`），同时提供 `createOpenCodeV1Hooks` 兼容 1.x。
 - **Claude Code hooks**（`@akslcw/dsh-negative-ledger/claude-code`，Tier 2）：`dsh-negative-ledger-claude-hook` stdin/stdout 钩子入口，支持 `PreToolUse`（`permissionDecision: "deny"`）、`PostToolUse` 与 `PostToolUseFailure`（`additionalContext`）及 `Write`/`Edit` 写后自动失效。
+- **Antigravity hooks**（`@akslcw/dsh-negative-ledger/antigravity`，Tier 2）：`dsh-negative-ledger-antigravity-hook` `hooks.json` 钩子入口，支持 `PreToolUse`（`decision: "deny"`）与 `PostToolUse` 及 `write_file`/`edit_file` 写后自动失效。
 - **MCP 兜底**（`@akslcw/dsh-negative-ledger/mcp`，Tier 3 pull 模型）：零依赖 JSON-RPC 2.0 stdio 服务（`dsh-negative-ledger-mcp`），暴露 `ledger_check`、`ledger_record_failure`、`ledger_record_success`、`ledger_observe_file` 与 `ledger_stats`。
+
+一条命令接入任意宿主：
+
+```sh
+npx @akslcw/dsh-negative-ledger init --claude      # 或 --opencode / --antigravity / --mcp（加 --global 写入全局配置）
+```
 
 ## 已知限制与后续
 

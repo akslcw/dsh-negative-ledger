@@ -23,8 +23,10 @@ import { SqliteLedgerStore } from './store-sqlite.ts'
 import type { LedgerStore } from './store.ts'
 import { collectLedgerStats, formatAge, formatBytes, FACT_KINDS, FACT_STATUSES } from './stats.ts'
 import type { LedgerStats } from './stats.ts'
+import { runInit } from './init.ts'
+import type { InitTarget } from './init.ts'
 
-const USAGE = 'usage: dsh-negative-ledger [--dir <path>] [--backend sqlite|jsonl] <list | show <id> | stale | stats [--details] [--facts]>'
+const USAGE = 'usage: dsh-negative-ledger [--dir <path>] [--backend sqlite|jsonl] <list | show <id> | stale | stats [--details] [--facts] | init --claude|--opencode|--antigravity|--mcp [--mode warn|block] [--global]>'
 
 export interface CliResult {
   /** Process exit code: 0 on success, 1 on usage or ledger errors. */
@@ -53,11 +55,20 @@ export async function runCli(argv: string[]): Promise<CliResult> {
   let id: string | undefined
   let details = false
   let facts = false
+  let initTarget: InitTarget | undefined
+  let initMode: 'warn' | 'block' | undefined
+  let initGlobal = false
+  let initCommand: string | undefined
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index] ?? ''
     if (arg === '--details') { details = true; continue }
     if (arg === '--facts') { facts = true; continue }
-    if (arg === '--dir' || arg === '--backend') {
+    if (arg === '--global') { initGlobal = true; continue }
+    if (arg === '--claude') { initTarget = 'claude'; continue }
+    if (arg === '--opencode') { initTarget = 'opencode'; continue }
+    if (arg === '--antigravity') { initTarget = 'antigravity'; continue }
+    if (arg === '--mcp') { initTarget = 'mcp'; continue }
+    if (arg === '--dir' || arg === '--backend' || arg === '--mode' || arg === '--command') {
       const value = argv[index + 1]
       if (value === undefined) {
         emit(`missing value for ${arg}`)
@@ -65,7 +76,14 @@ export async function runCli(argv: string[]): Promise<CliResult> {
         return { code: 1, lines: result.lines }
       }
       if (arg === '--dir') dir = value
-      else backendFlag = value
+      else if (arg === '--backend') backendFlag = value
+      else if (arg === '--mode') {
+        if (value !== 'warn' && value !== 'block') {
+          emit(`invalid --mode "${value}" — expected warn or block`)
+          return { code: 1, lines: result.lines }
+        }
+        initMode = value
+      } else initCommand = value
       index += 1
       continue
     }
@@ -88,6 +106,29 @@ export async function runCli(argv: string[]): Promise<CliResult> {
   if ((details || facts) && command !== 'stats') {
     emit('--details and --facts are only valid with stats')
     return { code: 1, lines: result.lines }
+  }
+
+  if (command === 'init') {
+    if (initTarget === undefined) {
+      emit('init requires one target: --claude, --opencode, --antigravity, or --mcp')
+      emit(USAGE)
+      return { code: 1, lines: result.lines }
+    }
+    try {
+      const initResult = runInit({
+        target: initTarget,
+        cwd: process.cwd(),
+        global: initGlobal,
+        ...(dir !== undefined ? { dir } : {}),
+        ...(initMode !== undefined ? { mode: initMode } : {}),
+        ...(initCommand !== undefined ? { command: initCommand } : {}),
+      })
+      emit(initResult.summary)
+      return result
+    } catch (error) {
+      emit(`init failed: ${String(error)}`)
+      return { code: 1, lines: result.lines }
+    }
   }
 
   const effectiveDir = dir ?? join(process.cwd(), '.ledger')

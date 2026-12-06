@@ -111,6 +111,18 @@ export type {
   ClaudeHookOutput,
 } from './adapters/claude-code.ts'
 export {
+  ANTIGRAVITY_CAPABILITIES,
+  antigravityHooksSnippet,
+  handleAntigravityHookPayload,
+  parseAntigravityHookArgs,
+  runAntigravityHookStdin,
+} from './adapters/antigravity.ts'
+export type {
+  AntigravityHookEventName,
+  AntigravityHookInput,
+  AntigravityHookOutput,
+} from './adapters/antigravity.ts'
+export {
   MCP_CAPABILITIES,
   MCP_PROTOCOL_VERSION,
   createMcpLedgerServer,

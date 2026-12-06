@@ -1,7 +1,7 @@
 {
   "name": "@akslcw/dsh-negative-ledger",
-  "version": "1.0.0",
-  "description": "Host-agnostic agent negative-knowledge ledger (DSH, OpenCode, Claude Code hooks, MCP): records failed paths with evidence hashes and retry conditions, auto-invalidates on evidence change.",
+  "version": "1.1.0",
+  "description": "Host-agnostic agent negative-knowledge ledger (DSH, OpenCode, Claude Code, Antigravity, MCP): records failed paths with evidence hashes and retry conditions, auto-invalidates on evidence change.",
   "type": "module",
   "license": "MIT",
   "author": "akslcw",
@@ -33,6 +33,10 @@
       "types": "./dist/claude-code.d.mts",
       "default": "./dist/claude-code.mjs"
     },
+    "./antigravity": {
+      "types": "./dist/antigravity.d.mts",
+      "default": "./dist/antigravity.mjs"
+    },
     "./mcp": {
       "types": "./dist/mcp.d.mts",
       "default": "./dist/mcp.mjs"
@@ -42,6 +46,7 @@
   "bin": {
     "dsh-negative-ledger": "dist/bin.mjs",
     "dsh-negative-ledger-claude-hook": "dist/bin-claude-hook.mjs",
+    "dsh-negative-ledger-antigravity-hook": "dist/bin-antigravity-hook.mjs",
     "dsh-negative-ledger-mcp": "dist/bin-mcp.mjs"
   },
   "files": [

@@ -241,7 +241,14 @@ Beyond DeepSeek Harness (Tier 1 native push), `@akslcw/dsh-negative-ledger` ship
 - **Adapter Contract v1** (`@akslcw/dsh-negative-ledger/adapter`): `createHostLedgerAdapter` covering pre-execute decisions, post-execute observations, file-state observation (`observePathWithStat`), session/agent identity stabilization, and capability tiers (Tier 1 / 2 / 3).
 - **OpenCode** (`@akslcw/dsh-negative-ledger/opencode`, Tier 2): `createOpenCodePlugin` / `registerOpenCodeHooks` for OpenCode v2 (`ctx.tool.hook("execute.before" / "execute.after")` + `file.edited`), plus `createOpenCodeV1Hooks` for legacy 1.x hook maps.
 - **Claude Code hooks** (`@akslcw/dsh-negative-ledger/claude-code`, Tier 2): stdin/stdout hook handler (`dsh-negative-ledger-claude-hook`) supporting `PreToolUse` (`permissionDecision: "deny"`), `PostToolUse`, and `PostToolUseFailure` (`additionalContext`), with `Write`/`Edit` auto-invalidation.
+- **Antigravity hooks** (`@akslcw/dsh-negative-ledger/antigravity`, Tier 2): `hooks.json` stdin/stdout handler (`dsh-negative-ledger-antigravity-hook`) supporting `PreToolUse` (`decision: "deny"`) and `PostToolUse` with `write_file`/`edit_file` auto-invalidation.
 - **MCP fallback** (`@akslcw/dsh-negative-ledger/mcp`, Tier 3 pull model): zero-dependency JSON-RPC 2.0 stdio server (`dsh-negative-ledger-mcp`) exposing `ledger_check`, `ledger_record_failure`, `ledger_record_success`, `ledger_observe_file`, and `ledger_stats`.
+
+One-command setup for any host:
+
+```sh
+npx @akslcw/dsh-negative-ledger init --claude      # or --opencode / --antigravity / --mcp (add --global for user-wide config)
+```
 
 ## Known limitations and deferred work
 

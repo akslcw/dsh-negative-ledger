@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1018"/>
+      <stop offset="100%" stop-color="#131b26"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="1" opacity="0.5"/>
+    </pattern>
+  </defs>
+
+  <rect width="1280" height="640" fill="url(#bg)"/>
+  <rect width="1280" height="640" fill="url(#grid)"/>
+
+  <!-- Subtle glow -->
+  <circle cx="960" cy="310" r="240" fill="#0ea5e9" opacity="0.06"/>
+  <circle cx="1050" cy="340" r="180" fill="#10b981" opacity="0.05"/>
+
+  <!-- Left column: Title & Value Prop -->
+  <rect x="88" y="138" width="64" height="5" rx="2.5" fill="url(#accent)"/>
+  <text x="88" y="210" fill="#f8fafc" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="54" font-weight="700" letter-spacing="-1">dsh-negative-ledger</text>
+  <text x="88" y="264" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="25" font-weight="400">Evidence-bound negative-knowledge gate for coding agents.</text>
+  <text x="88" y="302" fill="#64748b" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="21" font-weight="400">Record disproven paths · Auto-invalidate on file change · Share across subagents</text>
+
+  <!-- Host badges -->
+  <g transform="translate(88, 368)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" font-weight="600">
+    <rect x="0" y="0" width="84" height="36" rx="8" fill="#162032" stroke="#334155"/>
+    <text x="42" y="24" text-anchor="middle" fill="#38bdf8">DSH</text>
+
+    <rect x="98" y="0" width="122" height="36" rx="8" fill="#162032" stroke="#334155"/>
+    <text x="159" y="24" text-anchor="middle" fill="#38bdf8">OpenCode</text>
+
+    <rect x="234" y="0" width="144" height="36" rx="8" fill="#162032" stroke="#334155"/>
+    <text x="306" y="24" text-anchor="middle" fill="#38bdf8">Claude Code</text>
+
+    <rect x="392" y="0" width="146" height="36" rx="8" fill="#162032" stroke="#334155"/>
+    <text x="465" y="24" text-anchor="middle" fill="#38bdf8">Antigravity</text>
+
+    <rect x="552" y="0" width="84" height="36" rx="8" fill="#162032" stroke="#334155"/>
+    <text x="594" y="24" text-anchor="middle" fill="#34d399">MCP</text>
+  </g>
+
+  <!-- Version / SQLite footer -->
+  <text x="88" y="486" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16">SQLite WAL · Retry Leases · Fail-Open Circuit Breaker · Zero False Positives</text>
+
+  <!-- Right column: State machine diagram -->
+  <g transform="translate(820, 140)">
+    <!-- Card 1: Failed Path (Active) -->
+    <rect x="0" y="0" width="350" height="84" rx="12" fill="#1e1b24" stroke="#f43f5e" stroke-width="1.5"/>
+    <circle cx="34" cy="42" r="10" fill="#f43f5e"/>
+    <text x="60" y="36" fill="#fda4af" font-family="ui-monospace, monospace" font-size="16" font-weight="700">ACTIVE · BLOCKED</text>
+    <text x="60" y="60" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="14">outcome + precondition witness</text>
+
+    <!-- Arrow 1 -->
+    <line x1="175" y1="84" x2="175" y2="140" stroke="#475569" stroke-width="2" stroke-dasharray="4 4"/>
+    <polygon points="169,134 181,134 175,144" fill="#38bdf8"/>
+
+    <!-- Card 2: Evidence Changed (Stale) -->
+    <rect x="0" y="144" width="350" height="84" rx="12" fill="#132232" stroke="#38bdf8" stroke-width="1.5"/>
+    <circle cx="34" cy="186" r="10" fill="#38bdf8"/>
+    <text x="60" y="180" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="16" font-weight="700">STALE · LEASE GRANTED</text>
+    <text x="60" y="204" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="14">fs/observed or stat changed</text>
+
+    <!-- Arrow 2 -->
+    <line x1="175" y1="228" x2="175" y2="284" stroke="#475569" stroke-width="2" stroke-dasharray="4 4"/>
+    <polygon points="169,278 181,278 175,288" fill="#34d399"/>
+
+    <!-- Card 3: Resolved -->
+    <rect x="0" y="288" width="350" height="84" rx="12" fill="#0f2922" stroke="#34d399" stroke-width="1.5"/>
+    <circle cx="34" cy="330" r="10" fill="#34d399"/>
+    <text x="60" y="324" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="16" font-weight="700">RESOLVED · ALLOWED</text>
+    <text x="60" y="348" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="14">retry succeeded cleanly</text>
+  </g>
+</svg>
