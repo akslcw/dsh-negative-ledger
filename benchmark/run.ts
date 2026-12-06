@@ -29,6 +29,7 @@ import {
 } from './session-log.ts'
 import { resolveScenario } from './resolve.ts'
 import type { ScenarioSource } from './resolve.ts'
+import { probeDeniedCalls } from './counterfactual-probe.ts'
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const runsRoot = join(projectRoot, 'benchmark', 'runs')
@@ -332,11 +333,25 @@ async function main(): Promise<void> {
     })),
     policy: { warnInjections, releaseInjections, blockedByLedgerCalls, samples },
     denialBases,
-    decisionTimeTruth: {
-      assessed: false,
-      counterfactuallySuccessfulDenials: null,
-      reason: 'this collector runs no counterfactual probe against the workspace; task-level false blocks are unassessed',
-    },
+    decisionTimeTruth: (() => {
+      const probeEnabled = process.argv.includes('--probe-g2') || process.env.BENCHMARK_PROBE_G2 === '1'
+      const deniedCalls = toolCalls
+        .filter(call => call.isError && call.errorText.includes('blocked by negative-ledger'))
+        .map(call => ({ name: call.name, args: call.args }))
+      if (probeEnabled) {
+        const report = probeDeniedCalls(deniedCalls, workspace)
+        return {
+          assessed: report.assessed,
+          counterfactuallySuccessfulDenials: report.counterfactuallySuccessfulDenials,
+          reason: report.reason,
+        }
+      }
+      return {
+        assessed: false,
+        counterfactuallySuccessfulDenials: null,
+        reason: 'pass --probe-g2 or BENCHMARK_PROBE_G2=1 to run the private-copy counterfactual probe; task-level false blocks are unassessed',
+      }
+    })(),
     ledger: snapshotLedger(join(ledgerDir, 'ledger.db')),
     sessionFiles: copies,
     timeoutMs: scenario.timeoutMs,

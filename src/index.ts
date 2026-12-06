@@ -63,3 +63,62 @@ export type {
   Savings,
   SavingsSummary,
 } from './types.ts'
+export {
+  ADAPTER_CONTRACT_VERSION,
+  canonicalToolName,
+  createHostLedgerAdapter,
+  normalizeErrorCode,
+  normalizeToolArguments,
+  statPathObservation,
+} from './adapter.ts'
+export type {
+  HostAdapterConfig,
+  HostAdvisory,
+  HostCapabilities,
+  HostCapabilityTier,
+  HostFsObservation,
+  HostIdentity,
+  HostLedgerAdapter,
+  HostPostExecuteEvent,
+  HostPostExecuteOutcome,
+  HostPreExecuteDecision,
+  HostPreExecuteEvent,
+} from './adapter.ts'
+export {
+  OPENCODE_CAPABILITIES,
+  createOpenCodePlugin,
+  createOpenCodeV1Hooks,
+  registerOpenCodeHooks,
+} from './adapters/opencode.ts'
+export type {
+  OpenCodeAdapterConfig,
+  OpenCodeBusEvent,
+  OpenCodeToolAfterEvent,
+  OpenCodeToolBeforeEvent,
+  OpenCodeV2ContextLike,
+  RegisteredOpenCodeHooks,
+} from './adapters/opencode.ts'
+export {
+  CLAUDE_CODE_CAPABILITIES,
+  claudeSettingsSnippet,
+  handleClaudeHookPayload,
+  parseClaudeHookArgs,
+  runClaudeHookStdin,
+} from './adapters/claude-code.ts'
+export type {
+  ClaudeHookEventName,
+  ClaudeHookInput,
+  ClaudeHookOutput,
+} from './adapters/claude-code.ts'
+export {
+  MCP_CAPABILITIES,
+  MCP_PROTOCOL_VERSION,
+  createMcpLedgerServer,
+  parseMcpServerArgs,
+  runMcpStdioServer,
+} from './adapters/mcp.ts'
+export type {
+  JsonRpcRequest,
+  JsonRpcResponse,
+  McpLedgerServer,
+} from './adapters/mcp.ts'

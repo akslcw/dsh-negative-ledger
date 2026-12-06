@@ -234,6 +234,15 @@ The claim names the endpoint and says the service is temporarily unavailable; it
 
 Live limitation: commands without an explicit URL (`gh api`, `aws`, custom SDK wrappers) are not classified as `api_unavailable` in v1; they remain ordinary command failures. HTTP 429/5xx hidden behind `curl -f` 22 / `wget` 8 without an exposed status also stays unrecorded.
 
+## Multi-host adapters (1.0.0)
+
+Beyond DeepSeek Harness (Tier 1 native push), `@akslcw/dsh-negative-ledger` ships a frozen host-agnostic adapter contract ([ADAPTER-CONTRACT.md](ADAPTER-CONTRACT.md)) and multi-entrypoint adapters sharing the same transactional SQLite ledger:
+
+- **Adapter Contract v1** (`@akslcw/dsh-negative-ledger/adapter`): `createHostLedgerAdapter` covering pre-execute decisions, post-execute observations, file-state observation (`observePathWithStat`), session/agent identity stabilization, and capability tiers (Tier 1 / 2 / 3).
+- **OpenCode** (`@akslcw/dsh-negative-ledger/opencode`, Tier 2): `createOpenCodePlugin` / `registerOpenCodeHooks` for OpenCode v2 (`ctx.tool.hook("execute.before" / "execute.after")` + `file.edited`), plus `createOpenCodeV1Hooks` for legacy 1.x hook maps.
+- **Claude Code hooks** (`@akslcw/dsh-negative-ledger/claude-code`, Tier 2): stdin/stdout hook handler (`dsh-negative-ledger-claude-hook`) supporting `PreToolUse` (`permissionDecision: "deny"`), `PostToolUse`, and `PostToolUseFailure` (`additionalContext`), with `Write`/`Edit` auto-invalidation.
+- **MCP fallback** (`@akslcw/dsh-negative-ledger/mcp`, Tier 3 pull model): zero-dependency JSON-RPC 2.0 stdio server (`dsh-negative-ledger-mcp`) exposing `ledger_check`, `ledger_record_failure`, `ledger_record_success`, `ledger_observe_file`, and `ledger_stats`.
+
 ## Known limitations and deferred work
 
 - **Single-writer JSONL (legacy)**: `backend: jsonl` keeps the v0 single-process store for migrations and debugging; concurrent multi-process writers are unsupported there. The default `backend: sqlite` is the transactional WAL store with unique indexes, idempotent operation receipts, and crash recovery.

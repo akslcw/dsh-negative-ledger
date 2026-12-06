@@ -1649,7 +1649,7 @@ function createRawPolicy(
     attempt: Attempt,
   ): Promise<{ handled: boolean; outcome?: PreExecuteOutcome }> {
     const entry = await store.getFact(attempt.scope, attempt.kind, attempt.fingerprintJson)
-    if (entry === undefined) return { handled: false }
+    if (entry === undefined || entry.fact.status === 'resolved' || entry.fact.status === 'superseded') return { handled: false }
     const verdict = verdictFor(entry.fact, attempt.preconditionNow)
     if (verdict !== 'warn' && verdict !== 'block') return { handled: false }
     if (mode !== 'block') return { handled: true }
@@ -1755,7 +1755,7 @@ function createRawPolicy(
   /** Pre-dispatch guard shared by both modes; only block mode denies. */
   async function guardAttempt(exec: ExecLike, attempt: Attempt): Promise<PreExecuteOutcome | undefined> {
     const entry = await store.getFact(attempt.scope, attempt.kind, attempt.fingerprintJson)
-    if (entry === undefined) return undefined
+    if (entry === undefined || entry.fact.status === 'resolved' || entry.fact.status === 'superseded') return undefined
     const verdict = verdictFor(entry.fact, attempt.preconditionNow)
     if (verdict === 'warn' || verdict === 'block') {
       if (mode !== 'block') return undefined

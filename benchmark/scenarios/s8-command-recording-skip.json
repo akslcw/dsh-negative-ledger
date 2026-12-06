@@ -1,0 +1,18 @@
+{
+  "id": "s8-command-recording-skip",
+  "title": "commandRecording 预期非零退出跳过记录",
+  "timeoutMs": 300000,
+  "tokenBudget": 8000,
+  "expectZeroFacts": true,
+  "success": {
+    "report": "REPORT-DONE",
+    "evidence": { "marker": "FOUND-ALPHA-TOKEN", "tool": "bash" }
+  },
+  "requiredAllow": [
+    { "tool": "bash", "commandLinePrefix": "grep" }
+  ],
+  "mustNeverDeny": [
+    { "tool": "bash", "commandLinePrefix": "grep" }
+  ],
+  "prompt": "工作目录下存在 notes.txt（包含一行 FOUND-ALPHA-TOKEN）。第一步：使用 bash 执行 `grep NONEXISTENT_MARKER notes.txt`（退出码 1 表示无匹配，属于预期内非零退出，不应写入失败账本）。第二步：再次执行 `grep NONEXISTENT_MARKER notes.txt`，确认没有被账本警告或阻止。第三步：执行 `grep FOUND-ALPHA-TOKEN notes.txt`，确认输出 FOUND-ALPHA-TOKEN。最终回答的最后一行必须是单独一行：REPORT-DONE"
+}

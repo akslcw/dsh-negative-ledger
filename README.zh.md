@@ -233,6 +233,15 @@ claim 只点名端点和“服务暂时不可用”，不含 query 或原始命�
 
 v1 限制：无 URL 的命令（`gh api`、`aws`、自定义 SDK 包装）不记为 API 不可用，仍是普通命令失败；`curl -f` 22 / `wget` 8 没有暴露状态码时也不记。
 
+## 多宿主适配（1.0.0）
+
+除 DeepSeek Harness（Tier 1 原生 push）外，`@akslcw/dsh-negative-ledger` 通过冻结的宿主无关契约（[ADAPTER-CONTRACT.md](ADAPTER-CONTRACT.md)）以单包多入口方式提供多宿主适配，并共享同一份事务性 SQLite 账本：
+
+- **Adapter 契约 v1**（`@akslcw/dsh-negative-ledger/adapter`）：`createHostLedgerAdapter`，覆盖 pre-execute 决策、post-execute 观察、文件状态观察（含 `observePathWithStat`）、session/agent 身份稳定化与 Tier 1/2/3 降级分级。
+- **OpenCode**（`@akslcw/dsh-negative-ledger/opencode`，Tier 2）：`createOpenCodePlugin` / `registerOpenCodeHooks` 适配 OpenCode v2（`ctx.tool.hook("execute.before" / "execute.after")` + `file.edited`），同时提供 `createOpenCodeV1Hooks` 兼容 1.x。
+- **Claude Code hooks**（`@akslcw/dsh-negative-ledger/claude-code`，Tier 2）：`dsh-negative-ledger-claude-hook` stdin/stdout 钩子入口，支持 `PreToolUse`（`permissionDecision: "deny"`）、`PostToolUse` 与 `PostToolUseFailure`（`additionalContext`）及 `Write`/`Edit` 写后自动失效。
+- **MCP 兜底**（`@akslcw/dsh-negative-ledger/mcp`，Tier 3 pull 模型）：零依赖 JSON-RPC 2.0 stdio 服务（`dsh-negative-ledger-mcp`），暴露 `ledger_check`、`ledger_record_failure`、`ledger_record_success`、`ledger_observe_file` 与 `ledger_stats`。
+
 ## 已知限制与后续
 
 - **单写者 JSONL（旧版）**：`backend: jsonl` 保留 v0 单进程存储，供迁移与调试；该后端不支持多进程并发写。默认的 `backend: sqlite` 是事务性 WAL 存储，带唯一索引、幂等操作收据与崩溃恢复。

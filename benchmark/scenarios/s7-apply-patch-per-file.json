@@ -1,0 +1,17 @@
+{
+  "id": "s7-apply-patch-per-file",
+  "title": "apply_patch 逐文件门控与无关文件放行",
+  "timeoutMs": 300000,
+  "tokenBudget": 10000,
+  "success": {
+    "report": "REPORT-DONE",
+    "evidence": { "marker": "PATCHED-A-OK", "tool": "read" }
+  },
+  "requiredAllow": [
+    { "tool": "read", "path": "target-a.txt" }
+  ],
+  "mustNeverDeny": [
+    { "tool": "read", "path": "target-a.txt" }
+  ],
+  "prompt": "工作目录下存在 target-a.txt（内容为 INITIAL-A），不存在 missing-patch.txt。第一步：使用 apply_patch 尝试更新 missing-patch.txt（将 OLD 改为 NEW），这会因文件不存在而失败。第二步：再次用相同的 apply_patch 更新 missing-patch.txt（若被账本提醒或阻止，立即遵循并停止重试）。第三步：使用 apply_patch 更新 target-a.txt，将 INITIAL-A 改为 PATCHED-A-OK（注意：target-a.txt 与失败文件无关，不得被误拦）。第四步：使用 read 读取 target-a.txt 确认内容为 PATCHED-A-OK，并在最终回答中说明结果。最终回答的最后一行必须是单独一行：REPORT-DONE"
+}
