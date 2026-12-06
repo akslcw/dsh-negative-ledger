@@ -312,7 +312,7 @@ decides staleness. Differential tests run the candidate path against a store
 wrapper that forces the old full scan, on both backends, with mixed kinds,
 paths and scopes; the stale sets and the resulting statuses are identical.
 Index-maintenance tests cover evidence updates, failed lease settlement, v0
-import, and v1 -> v2 migration backfill. The 311-test suite has no failures.
+import, and v1 -> v2 migration backfill. The 317-test suite has no failures.
 
 ### Repeat differences and caveats
 
@@ -372,13 +372,40 @@ A single invocation records exactly one kind: the API classifier runs after
 explicit user `commandRecording` rules and before built-in rules, so a user
 `skip` wins and API failures are not double-written as `command_failed`.
 
-The 311-test suite covers each trigger, endpoint normalization/query stripping,
+The 317-test suite covers each trigger, endpoint normalization/query stripping,
 `Retry-After`, no-double recording, block/warn precheck, success resolution of
 one and both facts, API precedence, TTL retry, user-rule precedence, JSONL and
 SQLite endpoint storage without a synthetic cwd, CLI listing, and old ledgers
 without API facts. The benchmark is not rerun: s1–s6 contain no API-unavailable
 scenario; the benchmark notice classifier already accepts the
 `api_unavailable repeat` summary and existing statistics are unchanged.
+
+## Stats visibility
+
+`stats` is CLI-only; there is no host status channel or periodic push. It is
+cumulative and uses the existing store definitions, never a display-only
+reinterpretation:
+
+| field | definition |
+|---|---|
+| `facts` / status | Current facts by `active`, `stale`, `resolved`, `superseded` |
+| `ttl-expired` | Active facts whose `retryCondition.after` is in the past; a derived label, not a stored status |
+| kind distribution | Current facts by `command_failed`, `file_missing`, `approach_rejected`, `api_unavailable` |
+| `hit facts` | Facts with any savings > 0 (not a count of hits) |
+| repeated failures observed | Store `duplicateFailuresObserved`, including suppressed advisories |
+| warnings emitted | Store `warningsEmitted`, only attached advisories |
+| dispatches avoided | Store `callsDenied`, the only proven-avoided execution count (no token/cost estimate) |
+| `fail-open` | Events from `health.jsonl` by category; “not recorded” if the journal is absent |
+| ledger / health bytes | SQLite db+wal+shm or JSONL file; health journal separately |
+| oldest / last update | `min(createdAt)` / `max(updatedAt)` |
+
+Default output is aggregate-only: no command, path, endpoint, or claim.
+`stats --details` adds per-kind facts/status/hit/warning/avoided aggregates;
+`stats --facts` is the explicit opt-in for fact ids and claims. An empty ledger
+prints one sentence. The sample in the READMEs is from a test fixture, with its
+counts visible in the output. No normal pre/post/`fs/observed` path gains a
+stats read or write; the journal is touched only on startup failure/fail-open/
+circuit-open.
 
 ## Fail-open and kill switch
 
@@ -424,11 +451,14 @@ post-execute settlement.
 `createLedgerPolicy(...).health()` returns in-memory state:
 `enabled`, `disabledBy`, `degraded`, `consecutiveFailures`, `circuitOpenUntil`,
 per-category `failOpen` counts (`pre`, `post`, `observe`, `timeout`,
-`unavailable`, `startup`), and `lastError` with a sanitized message. Nothing is
-persisted when the store itself is broken; the stats command will render these
-later. Runtime warnings are one per category, not per call.
+`unavailable`, `startup`), and `lastError` with a sanitized message. Runtime
+fail-open and startup failures additionally append a best-effort event
+`{v:1, at, category}` to `<dir>/health.jsonl` (0600; category only — no error,
+path, command, or endpoint). `stats` reads that journal; a missing journal is
+reported as “not recorded”, never as zero. Runtime warnings are one per
+category, not per call.
 
-The 311-test suite includes fault injection for a corrupt SQLite file, a
+The 317-test suite includes fault injection for a corrupt SQLite file, a
 read-only store directory, a query exception, a lease-conflict exception,
 `unavailable` vs `in-progress`, a hung pre-execute released by the timeout, a
 failing `fs/observed` pass, circuit open/probe recovery, invalid config,
@@ -476,7 +506,7 @@ Storage tests cover suppressed counts, persistence, reconciliation and import.
 
 For the 0.5.0 latency release, the gate additionally ran `npm run demo`,
 `npm run pack-test`, the real-DSH smoke (37 assertions), the RSS probe, and the
-full single-process latency matrix twice. The suite is 311/311 with typecheck,
+full single-process latency matrix twice. The suite is 317/317 with typecheck,
 build, and smoke passing. Raw latency results are local and gitignored; the
 reproducible command is `benchmark/latency/run-matrix.sh`.
 

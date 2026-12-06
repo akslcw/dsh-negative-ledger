@@ -49,7 +49,7 @@ Requires Node `^22.19.0 || >=24.0.0` (aligned with the official DSH engines rang
 ## CLI
 
 ```
-node src/cli.ts [--dir <path>] [--backend sqlite|jsonl] <list | show <id> | stale | stats>
+node src/cli.ts [--dir <path>] [--backend sqlite|jsonl] <list | show <id> | stale | stats [--details] [--facts]>
 ```
 
 The backend flag wins; otherwise the directory is auto-detected (`ledger.db` → sqlite, `ledger.jsonl` → jsonl); with neither present the primary sqlite backend is used.
@@ -59,7 +59,28 @@ The backend flag wins; otherwise the directory is auto-detected (`ledger.db` →
 | `list` | Every fact: status, kind, id, claim |
 | `show <id>` | One fact as pretty JSON |
 | `stale` | Facts invalidated by evidence change |
-| `stats` | Honest interception counters (duplicate failures observed, warnings emitted, calls denied) |
+| `stats` | Aggregate ledger value; default has no claims. `--details` adds per-kind/status aggregates; `--facts` adds fact ids and claims (explicit privacy opt-in) |
+
+## See what your ledger saved
+
+`stats` is cumulative and deliberately quiet; it never pushes a periodic message. Default output contains only aggregate counts — no command, path, endpoint, or claim. It is real output from a test fixture with three facts, two hit facts, one TTL-expired command, and a fail-open journal:
+
+```text
+negative-ledger — .ledger (jsonl)
+facts: 3 (active 3, stale 0, resolved 0, superseded 0; ttl-expired 1)
+  command_failed 1 · file_missing 1 · api_unavailable 1
+hit facts: 2
+  repeated failures observed: 1
+  warnings emitted: 1
+  dispatches avoided: 1
+fail-open: 3 recorded (pre 1, timeout 1, circuit 1; last 2026-12-06T03:32:19.152Z)
+ledger: 1.6 KiB · oldest 1s · last update 1s
+health journal: 179 B
+```
+
+`hit facts` counts facts with at least one hit, not the number of hits. `repeated failures observed` includes suppressed advisories; `warnings emitted` counts attached advisories; `dispatches avoided` is the only proven-avoided count (it is not a token/cost estimate). `ttl-expired` means an active fact whose `after` deadline has passed, not a stored status. All counters are cumulative.
+
+`stats --details` adds per-kind facts/status/hit/warning/avoided aggregates without claims. `stats --facts` is the explicit opt-in for fact ids and claims. An empty ledger prints one sentence, not a wall of zeros. Fail-open events are read from `<dir>/health.jsonl`; that journal contains only `{at, category}` — never an error message, path, or command — and its writes are best-effort (a read-only ledger directory loses the event rather than failing the host).
 
 ## Engine API
 
@@ -136,7 +157,7 @@ The ledger is **fail-open**: its own failure must never take the host down.
 - **Runtime failures.** Any store exception, `unavailable` decision, or timeout in `tools/pre-execute` becomes **allow**; in `tools/post-execute` it becomes **no additional contexts**, preserving the downstream result. `fs/observed` failures are swallowed and counted. The normal evidence deny and the block-mode `in-progress` deny are unchanged.
 - **Bounds.** Pre/post negotiation has a hard `failOpenTimeoutMs` (default 100ms). After `failOpenAfterFailures` (default 3) consecutive fail-open events, a circuit opens for `failOpenCooldownMs` (default 30000ms); one probe after the cooldown closes it on success. This keeps a broken store from adding its timeout to every call.
 - **Startup.** Invalid config or an unopenable/corrupt store is reported once to the console and the plugin mounts in bypass; the host starts normally. A SQLite constructor failure closes the handle it opened.
-- **Visibility.** Runtime fail-open emits a one-time `console.warn` per category and increments in-memory counters. `createLedgerPolicy(...).health()` returns `enabled`, `disabledBy`, `degraded`, `circuitOpenUntil`, per-category fail-open counts, and the last sanitized error. The stats command will render these later; counts are not persisted because the store may be the broken component.
+- **Visibility.** Runtime fail-open emits a one-time `console.warn` per category, keeps in-memory counters, and appends a category-only event to `<dir>/health.jsonl` (0600, best-effort; no error/path/command). `createLedgerPolicy(...).health()` remains the live in-process view; `stats` reads the journal.
 
 Boundary with `repeat-tool-reminder`: that guard nudges on byte-identical consecutive repeats within one session; the ledger is persistent, evidence-bound, and auto-invalidating across sessions.
 

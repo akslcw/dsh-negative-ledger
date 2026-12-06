@@ -57,8 +57,9 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { posix, win32 } from 'node:path'
+import { join, posix, win32 } from 'node:path'
 import { mismatchedWitnessKinds, retryVerdict, witnessKey } from './pure.ts'
+import { appendHealthEvent, healthJournalPath } from './health-journal.ts'
 import { parsePatchOperations } from './patch-plan.ts'
 import type { PatchOperationPlan } from './patch-plan.ts'
 import { JsonlLedgerStore } from './store-jsonl.ts'
@@ -256,6 +257,11 @@ export interface FailOpenHealth {
 }
 
 type PolicyCore = Omit<PolicyCallbacks, 'health'>
+
+export interface LedgerPolicyOptions {
+  /** Best-effort fail-open journal path (the plugin mount uses `<dir>/health.jsonl`). */
+  healthJournalPath?: string
+}
 
 export interface PolicyCallbacks {
   /** Feed one `fs/observed` event in; drives precondition witnessing and invalidation. */
@@ -2554,7 +2560,11 @@ function createBypassPolicy(
  * - `enabled:false` and the env kill switch return a no-op policy before any
  *   store call; `apply` additionally avoids constructing the store.
  */
-export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfig = {}): PolicyCallbacks {
+export function createLedgerPolicy(
+  store: LedgerStore,
+  config: LedgerPolicyConfig = {},
+  options: LedgerPolicyOptions = {},
+): PolicyCallbacks {
   if (envKillSwitchActive()) return createBypassPolicy('env')
   if (config.enabled === false) return createBypassPolicy('config')
   validateLedgerPolicyConfig(config)
@@ -2562,6 +2572,7 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
   const timeoutMs = config.failOpenTimeoutMs ?? 100
   const afterFailures = config.failOpenAfterFailures ?? 3
   const cooldownMs = config.failOpenCooldownMs ?? 30_000
+  const journalPath = options.healthJournalPath
   const health: FailOpenHealth = {
     enabled: true,
     degraded: false,
@@ -2605,9 +2616,11 @@ export function createLedgerPolicy(store: LedgerStore, config: LedgerPolicyConfi
     const message = sanitize(raw).slice(0, 240)
     health.lastError = { at: nowIso(), category, message }
     warnOnce(category, `fail-open (${category}): ${message}`)
+    if (journalPath !== undefined) appendHealthEvent(journalPath, category)
     if (health.consecutiveFailures >= afterFailures && !circuitOpen()) {
       health.circuitOpenUntil = new Date(Date.now() + cooldownMs).toISOString()
       health.degraded = true
+      if (journalPath !== undefined) appendHealthEvent(journalPath, 'circuit')
       warnOnce('circuit', `circuit open after ${health.consecutiveFailures} consecutive fail-open events`)
     }
   }
@@ -2743,6 +2756,8 @@ function startupLogError(message: string): void {
  * a bug in that boundary still cannot turn a tool call into a host failure.
  */
 export function apply(ctx: DshContextLike, config: Config = {}): PolicyCallbacks | undefined {
+  const ledgerDir = typeof config.dir === 'string' && config.dir !== '' ? config.dir : join(process.cwd(), '.ledger')
+  const journalPath = healthJournalPath(ledgerDir)
   const disabledBy = envKillSwitchActive() ? 'env' as const : config.enabled === false ? 'config' as const : undefined
   if (disabledBy !== undefined) {
     console.info(`[negative-ledger] disabled by ${disabledBy === 'env' ? 'DSH_NEGATIVE_LEDGER_DISABLED' : 'config.enabled=false'}`)
@@ -2754,6 +2769,7 @@ export function apply(ctx: DshContextLike, config: Config = {}): PolicyCallbacks
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     startupLogError(`config error; plugin bypassed: ${message}`)
+    appendHealthEvent(journalPath, 'startup')
     return createBypassPolicy('config-error', { at: nowIso(), category: 'startup', message: sanitize(message).slice(0, 240) })
   }
 
@@ -2766,15 +2782,17 @@ export function apply(ctx: DshContextLike, config: Config = {}): PolicyCallbacks
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     startupLogError(`store unavailable; plugin bypassed: ${message}`)
+    appendHealthEvent(journalPath, 'startup')
     return createBypassPolicy('startup', { at: nowIso(), category: 'startup', message: sanitize(message).slice(0, 240) })
   }
 
   let policy: PolicyCallbacks
   try {
-    policy = createLedgerPolicy(store, config)
+    policy = createLedgerPolicy(store, config, { healthJournalPath: journalPath })
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     startupLogError(`policy initialization failed; plugin bypassed: ${message}`)
+    appendHealthEvent(journalPath, 'startup')
     void store.close().catch(() => {})
     return createBypassPolicy('startup', { at: nowIso(), category: 'startup', message: sanitize(message).slice(0, 240) })
   }

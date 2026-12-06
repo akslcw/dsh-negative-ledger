@@ -21,8 +21,10 @@ import { pathToFileURL } from 'node:url'
 import { JsonlLedgerStore } from './store-jsonl.ts'
 import { SqliteLedgerStore } from './store-sqlite.ts'
 import type { LedgerStore } from './store.ts'
+import { collectLedgerStats, formatAge, formatBytes, FACT_KINDS, FACT_STATUSES } from './stats.ts'
+import type { LedgerStats } from './stats.ts'
 
-const USAGE = 'usage: dsh-negative-ledger [--dir <path>] [--backend sqlite|jsonl] <list | show <id> | stale | stats>'
+const USAGE = 'usage: dsh-negative-ledger [--dir <path>] [--backend sqlite|jsonl] <list | show <id> | stale | stats [--details] [--facts]>'
 
 export interface CliResult {
   /** Process exit code: 0 on success, 1 on usage or ledger errors. */
@@ -49,8 +51,12 @@ export async function runCli(argv: string[]): Promise<CliResult> {
   let backendFlag: string | undefined
   let command: string | undefined
   let id: string | undefined
+  let details = false
+  let facts = false
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index] ?? ''
+    if (arg === '--details') { details = true; continue }
+    if (arg === '--facts') { facts = true; continue }
     if (arg === '--dir' || arg === '--backend') {
       const value = argv[index + 1]
       if (value === undefined) {
@@ -77,6 +83,10 @@ export async function runCli(argv: string[]): Promise<CliResult> {
   }
   if (command === undefined) {
     emit(USAGE)
+    return { code: 1, lines: result.lines }
+  }
+  if ((details || facts) && command !== 'stats') {
+    emit('--details and --facts are only valid with stats')
     return { code: 1, lines: result.lines }
   }
 
@@ -129,19 +139,52 @@ export async function runCli(argv: string[]): Promise<CliResult> {
         return result
       }
       case 'stats': {
-        const entries = await store.queryFacts()
-        const active = entries.filter(entry => entry.fact.status === 'active').length
-        const stale = entries.filter(entry => entry.fact.status === 'stale').length
-        const resolved = entries.filter(entry => entry.fact.status === 'resolved').length
-        const superseded = entries.filter(entry => entry.fact.status === 'superseded').length
-        const summary = await store.summarize()
-        emit(`facts: ${entries.length} (active ${active}, stale ${stale}, resolved ${resolved}, superseded ${superseded})`)
-        emit(`duplicate failures observed: ${summary.duplicateFailuresObserved}`)
-        emit(`warnings emitted: ${summary.warningsEmitted}`)
-        emit(`calls denied: ${summary.callsDenied}`)
-        for (const entry of entries) {
-          if (entry.fact.savings.warningsEmitted + entry.fact.savings.callsDenied === 0) continue
-          emit(`hit: ${entry.fact.kind} — warnings ${entry.fact.savings.warningsEmitted}, denied ${entry.fact.savings.callsDenied} — ${entry.fact.claim}`)
+        const stats = await collectLedgerStats(store, effectiveDir, resolvedBackend.backend)
+        emit(`negative-ledger — ${effectiveDir} (${resolvedBackend.backend})`)
+        if (stats.factsTotal === 0) {
+          emit('No negative facts yet — nothing has been disproven in this ledger.')
+          if (stats.failOpen.present && stats.failOpen.events > 0) {
+            emit(formatFailOpen(stats))
+            emit(`health journal: ${formatBytes(stats.healthBytes)}`)
+          }
+          return result
+        }
+        emit(`facts: ${stats.factsTotal} (active ${stats.statuses.active}, stale ${stats.statuses.stale}, resolved ${stats.statuses.resolved}, superseded ${stats.statuses.superseded}; ttl-expired ${stats.ttlExpired})`)
+        const kindCounts = FACT_KINDS
+          .filter(kind => stats.kinds[kind].facts > 0)
+          .map(kind => `${kind} ${stats.kinds[kind].facts}`)
+        if (kindCounts.length > 0) emit(`  ${kindCounts.join(' · ')}`)
+        emit(`hit facts: ${stats.factsHit}`)
+        emit(`  repeated failures observed: ${stats.duplicateFailuresObserved}`)
+        emit(`  warnings emitted: ${stats.warningsEmitted}`)
+        emit(`  dispatches avoided: ${stats.callsDenied}`)
+        emit(formatFailOpen(stats))
+        if (stats.ledgerBytes > 0 || stats.oldestAt !== undefined) {
+          const parts: string[] = [`ledger: ${formatBytes(stats.ledgerBytes)}`]
+          if (stats.oldestAt !== undefined) parts.push(`oldest ${formatAge(Date.now() - Date.parse(stats.oldestAt))}`)
+          if (stats.lastUpdatedAt !== undefined) parts.push(`last update ${formatAge(Date.now() - Date.parse(stats.lastUpdatedAt))}`)
+          emit(parts.join(' · '))
+        }
+        if (stats.failOpen.present) emit(`health journal: ${formatBytes(stats.healthBytes)}`)
+
+        if (details) {
+          emit('by kind:')
+          for (const kind of FACT_KINDS) {
+            const entry = stats.kinds[kind]
+            if (entry.facts === 0) continue
+            const statuses = FACT_STATUSES
+              .filter(status => entry[status] > 0)
+              .map(status => `${status} ${entry[status]}`)
+            emit(`  ${kind}: facts ${entry.facts} (${statuses.join(', ')}${entry.ttlExpired > 0 ? `; ttl-expired ${entry.ttlExpired}` : ''}), hit ${entry.hitFacts}, warnings ${entry.warningsEmitted}, avoided ${entry.callsDenied}`)
+          }
+        }
+
+        if (facts) {
+          emit('facts:')
+          const entries = await store.queryFacts()
+          for (const entry of entries) {
+            emit(`  ${entry.fact.status}\t${entry.fact.kind}\t${entry.fact.id}\t${entry.fact.claim}`)
+          }
         }
         return result
       }
@@ -153,6 +196,16 @@ export async function runCli(argv: string[]): Promise<CliResult> {
   } finally {
     await store.close().catch(() => {})
   }
+}
+
+function formatFailOpen(stats: LedgerStats): string {
+  if (!stats.failOpen.present) return 'fail-open: not recorded (health journal absent)'
+  if (stats.failOpen.events === 0) return 'fail-open: 0 recorded (health journal present)'
+  const categories = (Object.entries(stats.failOpen.byCategory) as Array<[string, number]>)
+    .filter(([, count]) => count > 0)
+    .map(([category, count]) => `${category} ${count}`)
+  const last = stats.failOpen.lastAt === undefined ? '' : `; last ${stats.failOpen.lastAt}`
+  return `fail-open: ${stats.failOpen.events} recorded (${categories.join(', ')}${last})`
 }
 
 /** Print a {@link runCli} result and set the exit code. */

@@ -48,7 +48,7 @@ node demos/run-demos.ts      # S1 命令去重 / S2 缺失文件去重 / S3 证�
 ## CLI
 
 ```
-node src/cli.ts [--dir <path>] [--backend sqlite|jsonl] <list | show <id> | stale | stats>
+node src/cli.ts [--dir <path>] [--backend sqlite|jsonl] <list | show <id> | stale | stats [--details] [--facts]>
 ```
 
 显式 `--backend` 优先；否则按目录自动识别（`ledger.db` → sqlite、`ledger.jsonl` → jsonl）；两者皆无时使用主后端 sqlite。
@@ -58,7 +58,28 @@ node src/cli.ts [--dir <path>] [--backend sqlite|jsonl] <list | show <id> | stal
 | `list` | 全部事实：status、kind、id、claim |
 | `show <id>` | 单条事实的格式化 JSON |
 | `stale` | 因证据变化而失效的事实 |
-| `stats` | 三个诚实指标：重复失败观察、警告发出、调用阻止 |
+| `stats` | 账本价值的聚合数字；默认不含 claim。`--details` 加按 kind/状态聚合；`--facts` 才输出 fact id 与 claim（显式隐私选择） |
+
+## 看你的账本省了多少事
+
+`stats` 是累计口径，且刻意安静：不主动推送周期消息。默认输出只有聚合数——不含命令、路径、endpoint 或 claim。下面是从测试夹具跑出的真实输出（3 条事实、2 条命中、1 条 TTL 过期、含 fail-open journal）：
+
+```text
+negative-ledger — .ledger (jsonl)
+facts: 3 (active 3, stale 0, resolved 0, superseded 0; ttl-expired 1)
+  command_failed 1 · file_missing 1 · api_unavailable 1
+hit facts: 2
+  repeated failures observed: 1
+  warnings emitted: 1
+  dispatches avoided: 1
+fail-open: 3 recorded (pre 1, timeout 1, circuit 1; last 2026-12-06T03:32:19.152Z)
+ledger: 1.6 KiB · oldest 1s · last update 1s
+health journal: 179 B
+```
+
+`hit facts` 是“有任意命中的事实数”，不是命中次数。`repeated failures observed` 包含 warning 被抑制的重复；`warnings emitted` 是实际附加的提醒；`dispatches avoided` 是唯一“已证明避免的派发”，不是 token/成本估算。`ttl-expired` 是 active 且 `after` 已过的派生计数，不是 store status。所有计数都是累计值。
+
+`stats --details` 增加按 kind 的事实/状态/命中/警告/避免派发聚合，仍不含 claim；`stats --facts` 才显式输出 fact id 与 claim。空账本只显示一句人话，不铺 0。fail-open 事件从 `<dir>/health.jsonl` 读取；该 journal 只含 `{at, category}`，绝不含错误消息、路径或命令，写入是 best-effort（只读目录会丢失事件，但不会让宿主失败）。
 
 ## 引擎 API
 
@@ -135,7 +156,7 @@ node src/cli.ts [--dir <path>] [--backend sqlite|jsonl] <list | show <id> | stal
 - **运行期故障。** `tools/pre-execute` 中任何 store 异常、`unavailable` 判定或超时都变成**放行**；`tools/post-execute` 中变成**不附加 contexts**，下游结果原样保留；`fs/observed` 的失败被吞掉并计数。正常证据 deny 与 block 模式的 `in-progress` deny 不变。
 - **上限。** pre/post 协商有硬上限 `failOpenTimeoutMs`（默认 100ms）。连续 `failOpenAfterFailures`（默认 3）次 fail-open 后熔断 `failOpenCooldownMs`（默认 30000ms）；冷却后放一次探针，成功即恢复。坏 store 不会给每次调用都叠加超时。
 - **启动期。** config 非法或 store 打不开/损坏时，向 console 报错一次并以旁路模式挂载，宿主正常启动；SQLite 构造失败会关闭已打开的句柄。
-- **可观测性。** 运行期每类 fail-open 只 `console.warn` 一次，并累加内存计数。`createLedgerPolicy(...).health()` 返回 `enabled`、`disabledBy`、`degraded`、`circuitOpenUntil`、各类 fail-open 计数和最后一次已清理的错误。stats 命令后续呈现；计数不落盘，因为坏掉的可能正是 store。
+- **可观测性。** 运行期每类 fail-open 只 `console.warn` 一次，累加内存计数，并向 `<dir>/health.jsonl` 追加一条仅含类别的 best-effort 事件（0600；不含错误/路径/命令）。`createLedgerPolicy(...).health()` 仍是进程内实时视图；`stats` 读取该 journal。
 
 与 `repeat-tool-reminder` 的边界：它是对会话内连续字节级重复的临时提醒；本账本是跨会话、绑定证据、自动失效的持久知识。
 

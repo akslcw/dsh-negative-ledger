@@ -91,7 +91,8 @@ describe('startup and kill switch', () => {
       assert.equal(policy.health().disabledBy, 'config-error')
       assert.equal(listeners.size, 0)
       assert.equal(effects.length, 0)
-      assert.equal(existsSync(dir), false)
+      assert.equal(existsSync(join(dir, 'ledger.db')), false)
+      assert.equal(existsSync(join(dir, 'health.jsonl')), true)
     } finally {
       console.error = original
     }
