@@ -264,8 +264,8 @@ export function createMcpLedgerServer(config: HostAdapterConfig = {}): McpLedger
                 protocolVersion: MCP_PROTOCOL_VERSION,
                 capabilities: { tools: {} },
                 serverInfo: {
-                  name: 'dsh-negative-ledger',
-                  version: '1.1.0',
+                  name: 'negative-ledger',
+                  version: '1.1.1',
                 },
               },
             }

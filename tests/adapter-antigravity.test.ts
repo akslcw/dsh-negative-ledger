@@ -36,7 +36,7 @@ describe('Antigravity hooks.json adapter', () => {
         cwd: '/repo',
         toolCall: { id: 'tc_1', name: 'run_command', args: { CommandLine: 'npm test', Cwd: '/repo' } },
       }, cfg)
-      assert.deepEqual(pre1, {})
+      assert.deepEqual(pre1, { decision: 'ask' })
 
       const post1 = await handleAntigravityHookPayload({
         hookEventName: 'PostToolUse',
@@ -97,7 +97,7 @@ describe('Antigravity hooks.json adapter', () => {
         cwd: work,
         toolCall: { id: 'r3', name: 'read_file', args: { Path: target } },
       }, cfg)
-      assert.deepEqual(allowed, {})
+      assert.deepEqual(allowed, { decision: 'ask' })
     } finally {
       rmSync(dir, { recursive: true, force: true })
       rmSync(work, { recursive: true, force: true })

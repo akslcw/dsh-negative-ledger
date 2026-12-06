@@ -22,7 +22,7 @@
 
   <!-- Left column: Title & Value Prop -->
   <rect x="88" y="138" width="64" height="5" rx="2.5" fill="url(#accent)"/>
-  <text x="88" y="210" fill="#f8fafc" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="54" font-weight="700" letter-spacing="-1">dsh-negative-ledger</text>
+  <text x="88" y="210" fill="#f8fafc" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="58" font-weight="700" letter-spacing="-1">negative-ledger</text>
   <text x="88" y="264" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="25" font-weight="400">Evidence-bound negative-knowledge gate for coding agents.</text>
   <text x="88" y="302" fill="#64748b" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="21" font-weight="400">Record disproven paths · Auto-invalidate on file change · Share across subagents</text>
 

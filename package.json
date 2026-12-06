@@ -1,17 +1,17 @@
 {
   "name": "@akslcw/dsh-negative-ledger",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Host-agnostic agent negative-knowledge ledger (DSH, OpenCode, Claude Code, Antigravity, MCP): records failed paths with evidence hashes and retry conditions, auto-invalidates on evidence change.",
   "type": "module",
   "license": "MIT",
   "author": "akslcw",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/akslcw/dsh-negative-ledger.git"
+    "url": "git+https://github.com/akslcw/negative-ledger.git"
   },
-  "homepage": "https://github.com/akslcw/dsh-negative-ledger#readme",
+  "homepage": "https://github.com/akslcw/negative-ledger#readme",
   "bugs": {
-    "url": "https://github.com/akslcw/dsh-negative-ledger/issues"
+    "url": "https://github.com/akslcw/negative-ledger/issues"
   },
   "publishConfig": {
     "access": "public"
@@ -54,10 +54,7 @@
     "cordis.patch.yml",
     "README.md",
     "README.zh.md",
-    "DESIGN.md",
-    "DESIGN-SQLITE.md",
-    "RETRY-CONTRACT.md",
-    "ADAPTER-CONTRACT.md"
+    "docs"
   ],
   "dsh": {
     "bundle": {

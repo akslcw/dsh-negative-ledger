@@ -155,11 +155,14 @@ export async function handleAntigravityHookPayload(
     ? (adapterOrConfig as HostLedgerAdapter)
     : createHostLedgerAdapter(ANTIGRAVITY_CAPABILITIES, adapterOrConfig as HostAdapterConfig)
 
+  const isPre = payload.hookEventName === 'PreToolUse'
+  const passThrough = (): AntigravityHookOutput => (isPre ? { decision: 'ask' } : {})
+
   try {
     const toolName = payload.toolCall?.name
-    if (!toolName) return {}
+    if (!toolName) return passThrough()
 
-    if (payload.hookEventName === 'PreToolUse') {
+    if (isPre) {
       const canonical = canonicalToolName(toolName)
       if (canonical === 'read') {
         for (const p of extractAntigravityPaths(payload.toolCall?.args)) {
@@ -174,7 +177,7 @@ export async function handleAntigravityHookPayload(
       if (decision.kind === 'deny') {
         return { decision: 'deny', reason: decision.reason }
       }
-      return {}
+      return { decision: 'ask' }
     }
 
     if (payload.hookEventName === 'PostToolUse') {
@@ -217,9 +220,9 @@ export async function handleAntigravityHookPayload(
       return {}
     }
 
-    return {}
+    return passThrough()
   } catch {
-    return {}
+    return passThrough()
   } finally {
     if (!isAdapter) {
       await adapter.close()
