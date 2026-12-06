@@ -117,9 +117,11 @@ describe('startup and kill switch', () => {
     }
   })
 
-  it('a read-only store directory bypasses startup', () => {
-    const dir = tempDir()
-    chmodSync(dir, 0o500)
+  it('an unwritable store path bypasses startup cleanly on all platforms', () => {
+    const root = tempDir()
+    const blocker = join(root, 'not-a-dir')
+    writeFileSync(blocker, 'x')
+    const dir = join(blocker, 'ledger')
     const { ctx, listeners } = captureCtx()
     const original = console.error
     console.error = () => {}
@@ -129,9 +131,8 @@ describe('startup and kill switch', () => {
       assert.equal(policy.health().disabledBy, 'startup')
       assert.equal(listeners.size, 0)
     } finally {
-      chmodSync(dir, 0o700)
       console.error = original
-      rmSync(dir, { recursive: true, force: true })
+      rmSync(root, { recursive: true, force: true })
     }
   })
 
