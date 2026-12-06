@@ -198,6 +198,11 @@ export interface LedgerPolicyConfig {
    * cannot lock a command forever on transient failures.
    */
   commandRetryAfterMs?: number
+  /**
+   * Retry TTL for auto-recorded `api_unavailable` facts (default 60000 ms).
+   * A parsed `Retry-After` signal overrides it for that fact (clamped 1s–1h).
+   */
+  apiRetryAfterMs?: number
   /** Repeat warning interval per session/fact (default 60000 ms); 0 disables suppression. */
   warningRepeatAfterMs?: number
   /**
@@ -494,6 +499,131 @@ export const DEFAULT_COMMAND_RECORDING_RULES: readonly CommandRecordingRule[] = 
 interface ResolvedCommandRecording {
   defaultAction: 'record' | 'skip'
   rules: readonly CommandRecordingRule[]
+  /** Rules authored by the operator; they take precedence over the API classifier. */
+  userRules: readonly CommandRecordingRule[]
+  /** Built-in rules; evaluated only after the API classifier. */
+  builtinRules: readonly CommandRecordingRule[]
+}
+
+/** A service-level failure extracted from one failed command invocation. */
+interface ApiFailure {
+  endpoint: string
+  reason: string
+  exitCode: number
+  retryAfterMs?: number
+}
+
+/** Known HTTP-client exit codes that mean the service was unreachable or broke mid-response. */
+const API_TRANSPORT_EXITS: Readonly<Record<string, ReadonlySet<number>>> = {
+  curl: new Set([7, 28, 52, 55, 56]),
+  wget: new Set([4]),
+}
+
+const API_TRANSPORT_PATTERNS: readonly RegExp[] = [
+  /\bECONNREFUSED\b/i,
+  /\bECONNRESET\b/i,
+  /\bETIMEDOUT\b/i,
+  /\bEAI_AGAIN\b/i,
+  /\bconnection refused\b/i,
+  /\bconnection reset\b/i,
+  /\bnetwork is unreachable\b/i,
+  /\bno route to host\b/i,
+  /\btemporary failure in name resolution\b/i,
+  /\bsocket hang up\b/i,
+  /\bconnection timed out\b/i,
+]
+
+const HTTP_STATUS_REASONS: Readonly<Record<number, string>> = {
+  408: 'Request Timeout',
+  429: 'Too Many Requests',
+  500: 'Internal Server Error',
+  501: 'Not Implemented',
+  502: 'Bad Gateway',
+  503: 'Service Unavailable',
+  504: 'Gateway Timeout',
+  505: 'HTTP Version Not Supported',
+  506: 'Variant Also Negotiates',
+  507: 'Insufficient Storage',
+  508: 'Loop Detected',
+  510: 'Not Extended',
+  511: 'Network Authentication Required',
+}
+
+/** Extract an explicit HTTP status; never guess from a bare number. */
+function httpStatusFrom(stderr: string): number | undefined {
+  const direct = /\bHTTP\/\d(?:\.\d)?\s+(\d{3})\b/i.exec(stderr)
+  if (direct !== null) return Number(direct[1])
+  const labelled = /\bstatus(?:\s+code)?\s*[:=]\s*(\d{3})\b/i.exec(stderr)
+  if (labelled !== null) return Number(labelled[1])
+  const curl = /\berror:\s*(\d{3})\b/i.exec(stderr)
+  if (curl !== null) return Number(curl[1])
+  const phrase = /\b(408|429|5\d{2})\s+(?:Request Timeout|Too Many Requests|Internal Server Error|Not Implemented|Bad Gateway|Service Unavailable|Gateway Timeout|HTTP Version Not Supported|Variant Also Negotiates|Insufficient Storage|Loop Detected|Not Extended|Network Authentication Required)\b/i.exec(stderr)
+  if (phrase !== null) return Number(phrase[1])
+  return undefined
+}
+
+/** Parse a Retry-After header/phrase if the command exposed one; clamp to 1s–1h. */
+function retryAfterFrom(stderr: string): number | undefined {
+  const clamp = (ms: number): number => Math.min(3_600_000, Math.max(1_000, Math.round(ms)))
+  const numeric = /\bretry-after\s*:\s*(\d+)\b/i.exec(stderr)
+  if (numeric !== null) return clamp(Number(numeric[1]) * 1000)
+  const phrase = /\bretry after\s+(\d+)\s*(?:seconds?|secs?|s)\b/i.exec(stderr)
+  if (phrase !== null) return clamp(Number(phrase[1]) * 1000)
+  const date = /\bretry-after\s*:\s*([^\r\n]+)/i.exec(stderr)
+  if (date !== null) {
+    const at = Date.parse(date[1]!.trim())
+    if (!Number.isNaN(at)) return clamp(at - Date.now())
+  }
+  return undefined
+}
+
+/** Normalize the first http(s) URL in a command to origin + path (no query/userinfo/fragment). */
+function apiEndpointFromCommand(command: string): string | undefined {
+  const match = /https?:\/\/[^\s"'`<>]+/i.exec(command)
+  if (match === null) return undefined
+  const raw = match[0].replace(/[),.;\]}]+$/, '')
+  try {
+    const url = new URL(raw)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
+    if (url.hostname === '') return undefined
+    const path = url.pathname === '/' ? '' : url.pathname.replace(/\/+$/, '')
+    return `${url.origin}${path}`
+  } catch {
+    return undefined
+  }
+}
+
+/** Classify a failed command as a service-level outage; undefined means "not an API outage". */
+function classifyApiFailure(
+  command: string,
+  exitCode: number,
+  stderr: string,
+): ApiFailure | undefined {
+  const endpoint = apiEndpointFromCommand(command)
+  if (endpoint === undefined) return undefined
+  const status = httpStatusFrom(stderr)
+  const apiStatus = status !== undefined && (status === 408 || status === 429 || (status >= 500 && status <= 599))
+  const head = commandHeadTokens(command)[0] ?? ''
+  const transport = API_TRANSPORT_EXITS[head]?.has(exitCode) === true
+    || API_TRANSPORT_PATTERNS.some(pattern => pattern.test(stderr))
+  // curl -f 22 / wget 8 are ordinary HTTP response errors unless an explicit
+  // API status was exposed. Preserve the existing skip behavior.
+  if (!apiStatus && (head === 'curl' && exitCode === 22 || head === 'wget' && exitCode === 8)) {
+    return undefined
+  }
+  if (!apiStatus && !transport) return undefined
+  const reason = apiStatus && status !== undefined
+    ? `HTTP ${status}${HTTP_STATUS_REASONS[status] === undefined ? '' : ` ${HTTP_STATUS_REASONS[status]}`}`
+    : transport
+      ? `${head === '' ? 'network' : head} exit ${exitCode} (network failure)`
+      : 'service unavailable'
+  const retryAfterMs = retryAfterFrom(stderr)
+  return {
+    endpoint,
+    reason,
+    exitCode,
+    ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+  }
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -596,7 +726,14 @@ function validateCommandRecordingRule(value: unknown, index: number): asserts va
 }
 
 function parseCommandRecording(policy: CommandRecordingPolicy | undefined): ResolvedCommandRecording {
-  if (policy === undefined) return { defaultAction: 'record', rules: DEFAULT_COMMAND_RECORDING_RULES }
+  if (policy === undefined) {
+    return {
+      defaultAction: 'record',
+      rules: DEFAULT_COMMAND_RECORDING_RULES,
+      userRules: [],
+      builtinRules: DEFAULT_COMMAND_RECORDING_RULES,
+    }
+  }
   const record = asRecord(policy)
   if (record === undefined) throw new Error('negative-ledger: commandRecording must be an object')
   const defaultAction = record.defaultAction ?? 'record'
@@ -611,8 +748,14 @@ function parseCommandRecording(policy: CommandRecordingPolicy | undefined): Reso
   }
   const userRules = (record.rules ?? []) as unknown[]
   userRules.forEach(validateCommandRecordingRule)
-  const rules = record.replaceDefaults === true ? userRules : [...userRules, ...DEFAULT_COMMAND_RECORDING_RULES]
-  return { defaultAction, rules: rules as CommandRecordingRule[] }
+  const builtinRules = record.replaceDefaults === true ? [] : DEFAULT_COMMAND_RECORDING_RULES
+  const rules = [...userRules, ...builtinRules]
+  return {
+    defaultAction,
+    rules: rules as CommandRecordingRule[],
+    userRules: userRules as CommandRecordingRule[],
+    builtinRules,
+  }
 }
 
 /** Validate every policy knob before a store is opened. Throws on invalid config. */
@@ -624,6 +767,10 @@ export function validateLedgerPolicyConfig(config: LedgerPolicyConfig): void {
   const commandRetryAfterMs = config.commandRetryAfterMs ?? 300_000
   if (!Number.isInteger(commandRetryAfterMs) || commandRetryAfterMs < 1) {
     throw new Error(`negative-ledger: invalid commandRetryAfterMs ${commandRetryAfterMs} — must be an integer >= 1`)
+  }
+  const apiRetryAfterMs = config.apiRetryAfterMs ?? 60_000
+  if (!Number.isInteger(apiRetryAfterMs) || apiRetryAfterMs < 1) {
+    throw new Error(`negative-ledger: invalid apiRetryAfterMs ${apiRetryAfterMs} — must be an integer >= 1`)
   }
   const warningRepeatAfterMs = config.warningRepeatAfterMs ?? 60_000
   if (!Number.isInteger(warningRepeatAfterMs) || warningRepeatAfterMs < 0) {
@@ -676,6 +823,7 @@ function createRawPolicy(
 ): PolicyCore {
   const mode = config.mode ?? 'warn'
   const commandRetryAfterMs = config.commandRetryAfterMs ?? 300_000
+  const apiRetryAfterMs = config.apiRetryAfterMs ?? 60_000
   const warningRepeatAfterMs = config.warningRepeatAfterMs ?? 60_000
   const leaseTtlMs = config.leaseTtlMs ?? 60_000
   const busyDeadlineMs = config.storeBusyDeadlineMs ?? 2000
@@ -946,6 +1094,21 @@ function createRawPolicy(
     return undefined
   }
 
+  /** API attempt for the first HTTP(S) URL in a command; API facts are global and have no preconditions. */
+  function apiAttemptFor(exec: ExecLike): Attempt | undefined {
+    if (!commandTools.has(exec.name)) return undefined
+    const args = argsOf(exec)
+    if (args === null || typeof args.command !== 'string' || args.command === '') return undefined
+    const endpoint = apiEndpointFromCommand(args.command)
+    if (endpoint === undefined) return undefined
+    return {
+      kind: 'api_unavailable',
+      scope: '',
+      fingerprintJson: JSON.stringify({ kind: 'api_unavailable', endpoint }),
+      preconditionNow: [],
+    }
+  }
+
   /** Parse the file operations of a patch-tool call; undefined means fall back to whole-patch. */
   function patchPlans(exec: ExecLike): PatchOperationPlan[] | undefined {
     const args = argsOf(exec)
@@ -1083,28 +1246,69 @@ function createRawPolicy(
    * head, optional literal stderr markers, and the shell result's
    * cancellation/sandbox flags. It never changes the fingerprint or evidence.
    */
-  function recordsCommandFailure(
+  function matchCommandRule(
+    rules: readonly CommandRecordingRule[],
+    exec: ExecLike,
+    tokens: readonly string[],
+    exitCode: number,
+    stderrText: string,
+  ): 'record' | 'skip' | undefined {
+    for (const rule of rules) {
+      if (rule.tools !== undefined && !rule.tools.includes(exec.name)) continue
+      if (rule.exitCodes !== undefined && !rule.exitCodes.includes(exitCode)) continue
+      if (!commandTokensMatch(tokens, rule.commandTokens)) continue
+      if (rule.action === 'record' && stderrMatchesAny(stderrText, rule.skipWhenStderr)) return 'skip'
+      return rule.action
+    }
+    return undefined
+  }
+
+  /**
+   * Classify one failed command as skip, ordinary command failure, or a
+   * service-level API outage. Explicit user rules win; the API classifier is
+   * evaluated before built-in rules so curl -f 22 / wget 8 can still be
+   * recognized as 429/5xx without changing their non-API skip behavior.
+   */
+  function classifyCommandFailure(
     exec: ExecLike,
     command: string,
     value: Record<string, unknown> | null,
     exitCode: number,
-  ): boolean {
+  ): { kind: 'skip' } | { kind: 'command' } | { kind: 'api'; failure: ApiFailure } {
     // A cancelled or sandbox-rejected invocation did not run to its own
     // failure semantics; recording it would be a false positive.
-    if (value?.aborted === true) return false
+    if (value?.aborted === true) return { kind: 'skip' }
     const sandbox = asRecord(value?.sandbox)
-    if (sandbox?.denied === true || sandbox?.runnerFailed === true) return false
+    if (sandbox?.denied === true || sandbox?.runnerFailed === true) return { kind: 'skip' }
     const stderr = asRecord(value?.stderr)
     const stderrText = typeof stderr?.text === 'string' ? stderr.text : ''
     const tokens = commandHeadTokens(command)
-    for (const rule of commandRecording.rules) {
-      if (rule.tools !== undefined && !rule.tools.includes(exec.name)) continue
-      if (rule.exitCodes !== undefined && !rule.exitCodes.includes(exitCode)) continue
-      if (!commandTokensMatch(tokens, rule.commandTokens)) continue
-      if (rule.action === 'record' && stderrMatchesAny(stderrText, rule.skipWhenStderr)) return false
-      return rule.action === 'record'
+    const user = matchCommandRule(commandRecording.userRules, exec, tokens, exitCode, stderrText)
+    if (user !== undefined) return { kind: user === 'record' ? 'command' : 'skip' }
+    const api = classifyApiFailure(command, exitCode, stderrText)
+    if (api !== undefined) return { kind: 'api', failure: api }
+    const builtin = matchCommandRule(commandRecording.builtinRules, exec, tokens, exitCode, stderrText)
+    if (builtin !== undefined) return { kind: builtin === 'record' ? 'command' : 'skip' }
+    return commandRecording.defaultAction === 'record' ? { kind: 'command' } : { kind: 'skip' }
+  }
+
+  function apiFact(failure: ApiFailure): FactInput {
+    return {
+      kind: 'api_unavailable',
+      scope: '',
+      fingerprint: JSON.stringify({ kind: 'api_unavailable', endpoint: failure.endpoint }),
+      claim: `service temporarily unavailable: ${sanitize(failure.endpoint)} (${sanitize(failure.reason)})`,
+      evidence: [{
+        role: 'outcome',
+        kind: 'command-exit',
+        exitCode: failure.exitCode,
+        stderrSignature: sanitize(failure.reason).slice(0, 200),
+      }],
+      retryCondition: {
+        type: 'after',
+        at: new Date(Date.now() + (failure.retryAfterMs ?? apiRetryAfterMs)).toISOString(),
+      },
     }
-    return commandRecording.defaultAction === 'record'
   }
 
   /**
@@ -1121,7 +1325,9 @@ function createRawPolicy(
       const value = (result.value ?? null) as Record<string, unknown> | null
       const exitCode = value?.exitCode
       if (typeof exitCode !== 'number' || exitCode === 0) return undefined
-      if (!recordsCommandFailure(exec, args.command, value, exitCode)) return undefined
+      const disposition = classifyCommandFailure(exec, args.command, value, exitCode)
+      if (disposition.kind === 'skip') return undefined
+      if (disposition.kind === 'api') return apiFact(disposition.failure)
       const stderr = value?.stderr as { text?: unknown } | undefined
       const stderrText = sanitize(typeof stderr?.text === 'string' ? stderr.text : '').slice(0, 200)
       return {
@@ -1263,6 +1469,7 @@ function createRawPolicy(
 
   /** Sanitized, length-capped preview of a command for model-facing text. */
   function commandPreview(fact: NegativeFact): string | undefined {
+    if (fact.fingerprint.kind === 'api_unavailable') return sanitize(fact.fingerprint.endpoint)
     if (fact.fingerprint.kind !== 'command_failed') return undefined
     const raw = sanitize(fact.fingerprint.commandLine)
     return raw.length <= 80 ? raw : `${raw.slice(0, 80)}…`
@@ -1304,6 +1511,19 @@ function createRawPolicy(
    * place.
    */
   function retryExplanation(fact: NegativeFact, current: PreconditionEvidence[]): string {
+    if (fact.kind === 'api_unavailable') {
+      const condition = fact.retryCondition
+      const retry = condition?.type === 'after'
+        ? `Retry the service after ${sanitize(condition.at)}; this is a service cooldown, not a verdict on the command or approach.`
+        : condition?.type === 'manual'
+          ? 'Retry requires explicit manual clearance.'
+          : condition?.type === 'never'
+            ? 'Retry is disabled by the recorded condition.'
+            : condition?.type === 'anyOf'
+              ? 'No alternative retry condition is satisfied.'
+              : 'The service can be retried after the cooldown.'
+      return `This is a service/API availability failure, not evidence that the command or approach is wrong. ${retry} No file re-read can release it early.`
+    }
     const witnesses = fact.evidence.filter(e => e.role === 'precondition')
     const key = (e: PreconditionEvidence): string => {
       if ('path' in e) return `${e.kind}:${e.path}`
@@ -1365,6 +1585,15 @@ function createRawPolicy(
   }
 
   function warnMessage(fact: NegativeFact, current: PreconditionEvidence[]): ContextMessage {
+    if (fact.kind === 'api_unavailable') {
+      return message(
+        'Negative-ledger: the service/API was unavailable on a previous attempt. This is not evidence the command or approach is wrong; this call was not blocked.\n'
+        + `- claim: ${fact.claim}\n`
+        + `- endpoint: ${commandPreview(fact) ?? 'unknown'}\n`
+        + retryExplanation(fact, current),
+        'api_unavailable repeat',
+      )
+    }
     const preview = commandPreview(fact)
     return message(
       'Negative-ledger: this action previously failed. Advisory only; this call was not blocked.\n'
@@ -1394,10 +1623,127 @@ function createRawPolicy(
 
   function denyReason(fact: NegativeFact, current: PreconditionEvidence[]): string {
     const suffix = retryExplanation(fact, current)
+    if (fact.kind === 'api_unavailable') {
+      return `blocked by negative-ledger (api_unavailable): ${fact.claim} — ${suffix}`
+    }
     const preview = commandPreview(fact)
     return `blocked by negative-ledger (${fact.kind}): ${fact.claim}`
       + (preview !== undefined ? ` [${preview}]` : '')
       + ` — ${suffix}`
+  }
+
+  /**
+   * API facts are outcome-only and global: no lease is needed. A warning/block
+   * fact short-circuits the command fact (API precedence); an allow/stale or
+   * absent API fact lets the command fact decide. Success resolves the API fact
+   * without a lease.
+   */
+  async function guardApiAttempt(
+    exec: ExecLike,
+    attempt: Attempt,
+  ): Promise<{ handled: boolean; outcome?: PreExecuteOutcome }> {
+    const entry = await store.getFact(attempt.scope, attempt.kind, attempt.fingerprintJson)
+    if (entry === undefined) return { handled: false }
+    const verdict = verdictFor(entry.fact, attempt.preconditionNow)
+    if (verdict !== 'warn' && verdict !== 'block') return { handled: false }
+    if (mode !== 'block') return { handled: true }
+    const result = await commitWithRetry(attempt, current => ({
+      factId: current.fact.id,
+      expectedRevision: current.revision,
+      decision: 'deny',
+      meta: opMeta(exec),
+    }))
+    if (result.kind !== 'applied') {
+      onFailOpen('unavailable', 'store unavailable while committing an API deny')
+      return { handled: true }
+    }
+    return { handled: true, outcome: { kind: 'deny', reason: denyReason(entry.fact, attempt.preconditionNow) } }
+  }
+
+  /** Resolve an existing API fact after a successful command to the same endpoint. */
+  async function resolveApiOnSuccess(exec: ExecLike): Promise<void> {
+    const attempt = apiAttemptFor(exec)
+    if (attempt === undefined) return
+    const entry = await store.getFact(attempt.scope, attempt.kind, attempt.fingerprintJson)
+    if (entry === undefined || entry.fact.status === 'resolved' || entry.lease !== undefined) return
+    try {
+      await store.transitionFacts([{
+        id: entry.fact.id,
+        expectedRevision: entry.revision,
+        transition: {
+          kind: 'resolved',
+          at: nowIso(),
+          ...(exec.callId !== undefined ? { via: exec.callId } : {}),
+        },
+      }], opMeta(exec))
+    } catch (error) {
+      if (!/store-busy/.test(String(error)) && !/revision conflict/.test(String(error))) throw error
+    }
+  }
+
+  /**
+   * Record an API outage and, on a repeat, attach the service-specific advisory.
+   * API facts never hold a lease; a command lease that was granted before the
+   * failure is released by the caller.
+   */
+  async function postApiFailure(
+    exec: ExecLike,
+    attempt: Attempt,
+    failure: FactInput,
+    contexts: ContextMessage[],
+    note: { owner: string; expiresAt: string } | undefined,
+  ): Promise<ContextMessage[]> {
+    const entry = await store.getFact(attempt.scope, attempt.kind, attempt.fingerprintJson)
+    const verdict = entry === undefined ? undefined : verdictFor(entry.fact, attempt.preconditionNow)
+    let warningFact: NegativeFact | undefined
+    if (entry !== undefined && (verdict === 'warn' || verdict === 'block')) {
+      const bucket = warningBucket(exec)
+      const signature = JSON.stringify(failure.evidence)
+      for (;;) {
+        const pendingWarning = bucket.get(entry.fact.id)
+        if (pendingWarning === undefined) break
+        await pendingWarning.settled
+        if (bucket.get(entry.fact.id) === pendingWarning) break
+      }
+      const previous = bucket.get(entry.fact.id)
+      let release!: () => void
+      const stamp = { signature, at: Date.now(), settled: new Promise<void>(resolve => { release = resolve }) }
+      const emitWarning = warningRepeatAfterMs === 0 || previous === undefined
+        || previous.signature !== signature || stamp.at - previous.at >= warningRepeatAfterMs
+      if (emitWarning) {
+        bucket.delete(entry.fact.id)
+        bucket.set(entry.fact.id, stamp)
+        if (bucket.size > 256) bucket.delete(bucket.keys().next().value!)
+      }
+      let applied = false
+      try {
+        const decision = await commitWithRetry(attempt, current => ({
+          factId: current.fact.id,
+          expectedRevision: current.revision,
+          decision: 'observe-warn',
+          emitWarning,
+          meta: opMeta(exec),
+        }))
+        applied = decision.kind === 'applied'
+        if (!applied) onFailOpen('unavailable', 'store unavailable while recording an API warning')
+        if (applied && emitWarning) warningFact = entry.fact
+      } finally {
+        if (!applied && emitWarning && bucket.get(entry.fact.id) === stamp) {
+          if (previous === undefined) bucket.delete(entry.fact.id)
+          else bucket.set(entry.fact.id, previous)
+        }
+        release()
+      }
+    }
+    try {
+      const recorded = await store.recordFact(failure, opMeta(exec))
+      if (warningFact !== undefined) warningFact = recorded.fact
+    } catch (error) {
+      if (!/active verification lease/.test(String(error)) && !/store-busy/.test(String(error))) throw error
+    }
+    if (warningFact !== undefined) contexts.push(warnMessage(warningFact, []))
+    if (note !== undefined) contexts.push(inProgressMessage(note))
+    return contexts
   }
 
   /** Pre-dispatch guard shared by both modes; only block mode denies. */
@@ -1982,6 +2328,13 @@ function createRawPolicy(
       // Freeze declared dependencies before dispatch; this is the only place a
       // command precondition can originate.
       freezeCommandDependencies(exec)
+      if (commandTools.has(exec.name)) {
+        const apiAttempt = apiAttemptFor(exec)
+        if (apiAttempt !== undefined) {
+          const api = await guardApiAttempt(exec, apiAttempt)
+          if (api.handled) return api.outcome
+        }
+      }
       return guardAttempt(exec, attempt)
     },
 
@@ -2006,6 +2359,8 @@ function createRawPolicy(
       }
       const attempt = attemptFor(exec)
       if (attempt === undefined) return []
+      const apiAttempt = apiAttemptFor(exec)
+      const failure = failureToRecord(exec, result, dependencyWitnesses)
       const contexts: ContextMessage[] = []
       const key = callKey(exec)
       // The in-progress advisory belongs to the call that LOST the lease
@@ -2014,27 +2369,38 @@ function createRawPolicy(
       const note = inProgressNotes.get(key)
       if (note !== undefined) inProgressNotes.delete(key)
       const lease = leases.get(key)
+      const meta = opMeta(exec)
+      const settle = async (request: Parameters<LedgerStore['settleLease']>[0]): Promise<SettleResult> => {
+        try {
+          return await store.settleLease(request)
+        } catch (error) {
+          // Busy: the settlement is lost; the next verification pass
+          // re-derives. Anything else is a real failure.
+          if (!/store-busy/.test(String(error))) throw error
+          return 'not-active'
+        }
+      }
+      // A service-level failure is not a failure of the command fact. Release
+      // any command lease won during pre-execution, then record only the API
+      // fact. This is the no-double-record boundary.
+      if (failure?.kind === 'api_unavailable') {
+        if (lease !== undefined) {
+          leases.delete(key)
+          await settle({ kind: 'released', leaseId: lease.leaseId, owner: lease.owner, meta })
+        }
+        if (apiAttempt !== undefined) return postApiFailure(exec, apiAttempt, failure, contexts, note)
+        return contexts
+      }
       if (lease !== undefined) {
         leases.delete(key)
-        const meta = opMeta(exec)
-        const settle = async (request: Parameters<LedgerStore['settleLease']>[0]): Promise<SettleResult> => {
-          try {
-            return await store.settleLease(request)
-          } catch (error) {
-            // Busy: the settlement is lost; the next verification pass
-            // re-derives. Anything else is a real failure.
-            if (!/store-busy/.test(String(error))) throw error
-            return 'not-active'
-          }
-        }
         if (isSuccess(exec, result)) {
           const settled = await settle({ kind: 'succeeded', leaseId: lease.leaseId, owner: lease.owner, meta })
           if (settled === 'applied' && lease.staleAtGrant) {
             const entry = await store.getFact(attempt.scope, attempt.kind, attempt.fingerprintJson)
             if (entry !== undefined) contexts.push(staleNote(entry.fact))
           }
+          await resolveApiOnSuccess(exec)
         } else {
-          const failure = failureToRecord(exec, result, dependencyWitnesses)
           if (failure !== undefined) {
             await settle({ kind: 'failed', leaseId: lease.leaseId, owner: lease.owner, fact: failure, meta })
           } else {
@@ -2069,10 +2435,10 @@ function createRawPolicy(
             if (!/store-busy/.test(String(error)) && !/revision conflict/.test(String(error))) throw error
           }
         }
+        await resolveApiOnSuccess(exec)
         if (note !== undefined) contexts.push(inProgressMessage(note))
         return contexts
       }
-      const failure = failureToRecord(exec, result, dependencyWitnesses)
       let warningFact: NegativeFact | undefined
       if (entry !== undefined && (verdict === 'warn' || verdict === 'block')) {
         const bucket = warningBucket(exec)

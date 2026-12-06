@@ -133,7 +133,13 @@ function fingerprintWithScope(kind: string, scope: string, fingerprintJson: stri
 /** Canonical scope-free fingerprint JSON for storage and keys. */
 function canonicalStoredFingerprint(input: FactInput): string {
   const parsed = JSON.parse(input.fingerprint) as Record<string, unknown>
-  const joined = normalizeFingerprint({ ...parsed, cwd: input.scope } as Fingerprint)
+  // Only command/file fingerprints carry the session cwd. Other kinds (for
+  // example api_unavailable's endpoint) must not acquire a synthetic cwd.
+  const joined = normalizeFingerprint(
+    parsed.kind === 'command_failed' || parsed.kind === 'file_missing'
+      ? { ...parsed, cwd: input.scope } as Fingerprint
+      : parsed as Fingerprint,
+  )
   if (joined.kind === 'command_failed' || joined.kind === 'file_missing') {
     const { cwd: _omitted, ...rest } = joined as Fingerprint & { cwd: string }
     return JSON.stringify(rest)

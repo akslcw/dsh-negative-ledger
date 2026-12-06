@@ -71,7 +71,7 @@ const store = new JsonlLedgerStore({ dir: LEDGER_DIR })
 const warnPolicy = createLedgerPolicy(store, { mode: 'warn' })
 const blockPolicy = createLedgerPolicy(store, { mode: 'block' })
 
-console.log('== S1 重复失败命令 ==')
+console.log('== S1 重复失败命令（服务不可用）==')
 const command = 'npm install --registry https://registry.npmmirror.com'
 console.log(`第 1 次执行: ${command} → exit 1 (ETIMEDOUT)`)
 const firstFail = await warnPolicy.postExecute(bashExec(command), bashFail(1))
@@ -82,14 +82,16 @@ console.log(`第 2 次执行同一命令 → exit 1`)
 const secondFail = await warnPolicy.postExecute(bashExec(command), bashFail(1))
 check('第二次重复被旧证据提醒', secondFail.length === 1
   && textOf(secondFail).includes('Negative-ledger')
-  && textOf(secondFail).includes('command exited 1 (bash)')
-  && textOf(secondFail).includes('Retry cooldown until'))
+  && textOf(secondFail).includes('service/API')
+  && textOf(secondFail).includes('Retry the service after'))
 console.log('  提醒内容摘要:')
 console.log(`    ${textOf(secondFail).split('\n')[0]}`)
 
 console.log(`第 3 次执行（block 模式）→ 派发前拦截`)
 const denied = await blockPolicy.preExecute(bashExec(command))
-check('block 模式在派发前 deny', denied?.kind === 'deny' && denied.reason.includes('command exited 1'))
+check('block 模式在派发前 deny', denied?.kind === 'deny'
+  && denied.reason.includes('api_unavailable')
+  && denied.reason.includes('service temporarily unavailable'))
 console.log(`    deny 原因: ${denied?.kind === 'deny' ? denied.reason : '(未拦截)'}`)
 
 console.log('\n== S2 重复读取不存在的文件 ==')

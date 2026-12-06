@@ -114,8 +114,8 @@ case-insensitive substring match and requires `action: record`.
 | `cargo test` | conditional | `101` record unless stderr shows a compile error | red test and compile error share exit 101 |
 | `npm`/`pnpm`/`yarn` `test` | conditional | `1` record unless stderr shows a setup failure | script/runner failure and red test share exit 1 |
 | `jest` / `vitest` | conditional | `1` record unless stderr shows a setup failure | red test and config failure share exit 1 |
-| `curl` | conditional | `1`, `3`, `22` skip; other non-zero record | transport failures are real; HTTP 4xx/5xx (`-f` exit 22) is an application response |
-| `wget` | conditional | `8` skip; other non-zero record | 8 is a server error response; network failures record |
+| `curl` | conditional | URL-bearing transport failures (`7/28/52/55/56`) become `api_unavailable`; `6/35` and no-URL commands keep the old record/skip behavior; `1/3/22` skip, except `-f` 22 with an exposed 408/429/5xx becomes `api_unavailable` | a service outage is separated from a disproven command; 4xx remains an application response |
+| `wget` | conditional | `4` becomes `api_unavailable`; `8` skip unless an exposed 408/429/5xx becomes `api_unavailable`; other non-zero record | same boundary; status must be exposed in stderr |
 | `read` | record only `FS_NOT_FOUND` | unchanged | other filesystem errors are not “file absent” |
 | `apply_patch` | conditional | attributable per-file failures record per-file; `FS_SAME_TARGET` / multi-refusal / unparsable text fall back to the whole patch | per-file gating; see below |
 | untracked tools | skip | — | only command/read/patch tool families are tracked |
@@ -312,7 +312,7 @@ decides staleness. Differential tests run the candidate path against a store
 wrapper that forces the old full scan, on both backends, with mixed kinds,
 paths and scopes; the stale sets and the resulting statuses are identical.
 Index-maintenance tests cover evidence updates, failed lease settlement, v0
-import, and v1 -> v2 migration backfill. The 291-test suite has no failures.
+import, and v1 -> v2 migration backfill. The 311-test suite has no failures.
 
 ### Repeat differences and caveats
 
@@ -334,6 +334,51 @@ fsync/GC tails (p99 8.6-10.1ms, max up to ~37ms at 10k).
   not whole-tool latency. No token-savings claim is made.
 - The benchmark is machine-specific (btrfs, powersave); rerun with
   `benchmark/latency/run-matrix.sh` on the target machine.
+
+## api_unavailable facts
+
+`api_unavailable` is a service-level fact, not a disproven path. It is keyed by
+normalized endpoint and has no precondition witness. v1 recognizes only tracked
+command tools whose command line contains an explicit `http(s)://` URL; no URL
+means no API fact.
+
+| signal | classification |
+|---|---|
+| HTTP 408, 429, 500–599 in stderr (`HTTP/...`, `status code ...`, `error: NNN`, reason phrase) | `api_unavailable` |
+| `curl` 7/28/52/55/56, `wget` 4, `ECONNREFUSED`/`ECONNRESET`/`ETIMEDOUT`/`EAI_AGAIN`, connection refused/reset, network unreachable, temporary DNS failure, socket hang up | `api_unavailable` |
+| `curl -f` 22 / `wget` 8 with no exposed 408/429/5xx | skip (existing behavior) |
+| HTTP 4xx other than 408/429, TLS certificate failure, `ENOTFOUND`/NXDOMAIN, malformed URL | `command_failed` or skip per existing rules |
+| cancelled / sandbox-rejected | skip |
+| no explicit URL | `command_failed`/skip per existing rules |
+
+Endpoint normalization: first URL, `scheme://host[:port]/path`, lowercased
+host, default port removed, userinfo/query/fragment stripped, trailing slashes
+trimmed, scope empty (shared across sessions). The claim is
+`service temporarily unavailable: <endpoint> (<reason>)`; it never includes the
+query string or raw command. A `curl -f` 22 / `wget` 8 without a readable status
+cannot be distinguished from an ordinary 4xx and stays skipped.
+
+Retry uses `apiRetryAfterMs` (default 60s); a `Retry-After` header/date in stderr
+overrides it (clamped 1s–1h). There is no `fs/observed` channel: the fact is
+resolved by a successful call to the same endpoint, or becomes `allow` at TTL.
+Block-mode text is “service cooldown, not a verdict on the command/approach”;
+warn mode attaches `api_unavailable repeat` with the same distinction. API facts
+never hold a lease.
+
+Precheck checks the API fact first. A block/warn API fact takes precedence over
+the command fact; an allow/stale or absent API fact lets the command fact decide.
+Success resolves both existing facts (API by endpoint, command by command).
+A single invocation records exactly one kind: the API classifier runs after
+explicit user `commandRecording` rules and before built-in rules, so a user
+`skip` wins and API failures are not double-written as `command_failed`.
+
+The 311-test suite covers each trigger, endpoint normalization/query stripping,
+`Retry-After`, no-double recording, block/warn precheck, success resolution of
+one and both facts, API precedence, TTL retry, user-rule precedence, JSONL and
+SQLite endpoint storage without a synthetic cwd, CLI listing, and old ledgers
+without API facts. The benchmark is not rerun: s1–s6 contain no API-unavailable
+scenario; the benchmark notice classifier already accepts the
+`api_unavailable repeat` summary and existing statistics are unchanged.
 
 ## Fail-open and kill switch
 
@@ -383,7 +428,7 @@ per-category `failOpen` counts (`pre`, `post`, `observe`, `timeout`,
 persisted when the store itself is broken; the stats command will render these
 later. Runtime warnings are one per category, not per call.
 
-The 291-test suite includes fault injection for a corrupt SQLite file, a
+The 311-test suite includes fault injection for a corrupt SQLite file, a
 read-only store directory, a query exception, a lease-conflict exception,
 `unavailable` vs `in-progress`, a hung pre-execute released by the timeout, a
 failing `fs/observed` pass, circuit open/probe recovery, invalid config,
@@ -431,7 +476,7 @@ Storage tests cover suppressed counts, persistence, reconciliation and import.
 
 For the 0.5.0 latency release, the gate additionally ran `npm run demo`,
 `npm run pack-test`, the real-DSH smoke (37 assertions), the RSS probe, and the
-full single-process latency matrix twice. The suite is 291/291 with typecheck,
+full single-process latency matrix twice. The suite is 311/311 with typecheck,
 build, and smoke passing. Raw latency results are local and gitignored; the
 reproducible command is `benchmark/latency/run-matrix.sh`.
 

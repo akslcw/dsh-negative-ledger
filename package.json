@@ -1,6 +1,6 @@
 {
   "name": "@akslcw/dsh-negative-ledger",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Agent negative-knowledge ledger for DeepSeek Harness: records failed paths with evidence hashes and retry conditions, auto-invalidates on evidence change.",
   "type": "module",
   "license": "MIT",

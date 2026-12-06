@@ -95,6 +95,7 @@ Override the row by `id` in a later layer (your profile's `cordis.patch.yml`) �
     failOpenTimeoutMs: 100
     dir: .ledger          # ledger directory (default .ledger)
     commandRetryAfterMs: 300000   # TTL on auto-recorded command facts
+    apiRetryAfterMs: 60000         # TTL on api_unavailable facts (Retry-After overrides)
     commandTools: [bash, pwsh]   # recorded as command_failed
     readTools: [read]            # recorded as file_missing
     patchTools: [apply_patch]   # per-file facts when attributable; whole-patch fallback
@@ -202,6 +203,16 @@ Tool, full command text, and effective cwd must match exactly. Files are absolut
 
 Failure records use pre-dispatch evidence, never retroactively captured observations. A fresh changed dependency permits verification, while unrelated changes do not. Only successful execution resolves the fact. Another process or restarted policy needs its own observations. With no rules, existing command behavior is preserved.
 
+## API availability failures
+
+Failures caused by an external service being unavailable are recorded as `api_unavailable`, not `command_failed`. The distinction matters: a service outage is a temporary external condition, not evidence that the command, path, or approach is wrong.
+
+v1 recognizes a failure only when the command line contains an explicit `http(s)://` URL; it keys the fact by normalized endpoint (`scheme://host[:port]/path`, query/userinfo/fragment stripped, global scope). Triggers: HTTP 408/429/5xx, transport failures (`curl` 7/28/52/55/56, `wget` 4, `ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`, `EAI_AGAIN`, connection-refused/reset and similar messages). HTTP 4xx other than 408/429, TLS certificate failures, `ENOTFOUND`/NXDOMAIN, malformed URLs, and commands without a URL remain `command_failed` or are skipped by the existing recording rules. `curl -f` 22 / `wget` 8 are routed to `api_unavailable` only when a 408/429/5xx status is exposed; otherwise their existing skip behavior is preserved.
+
+The claim names the endpoint and says the service is temporarily unavailable; it never includes the query string or raw command. Retry uses `apiRetryAfterMs` (default 60s), overridden by a `Retry-After` header/date when the output exposes one (clamped 1s–1h). The fact has no precondition witness: it is cleared by a successful call to the same endpoint or by TTL expiry; `fs/observed` does not apply. Block mode says “wait for the service”, warn mode attaches a service-specific advisory. A single invocation records either `api_unavailable` or `command_failed`, never both. An existing API fact takes precedence during precheck; success resolves both the API and command facts. Explicit user `commandRecording` rules still win over the built-in classifier.
+
+Live limitation: commands without an explicit URL (`gh api`, `aws`, custom SDK wrappers) are not classified as `api_unavailable` in v1; they remain ordinary command failures. HTTP 429/5xx hidden behind `curl -f` 22 / `wget` 8 without an exposed status also stays unrecorded.
+
 ## Known limitations and deferred work
 
 - **Single-writer JSONL (legacy)**: `backend: jsonl` keeps the v0 single-process store for migrations and debugging; concurrent multi-process writers are unsupported there. The default `backend: sqlite` is the transactional WAL store with unique indexes, idempotent operation receipts, and crash recovery.
@@ -209,6 +220,6 @@ Failure records use pre-dispatch evidence, never retroactively captured observat
 - Shell recording is per-command: `commandRecording` ships defaults that skip expected-non-zero exits (`grep`/`rg` 1–2, `diff` 1–2, `find` 1, test-runner setup failures, curl/wget HTTP 4xx/5xx) while still recording genuine failures. Compound/wrapped commands fall back to `defaultAction` (record); see [RETRY-CONTRACT.md](RETRY-CONTRACT.md).
 - Patch record granularity is conservative: a preflight error listing several refusals keeps the whole-patch fact because the host exposes only the first refusal's code. Per-file keys use the model's path spelling scoped by cwd, so `a.txt` and `./a.txt` remain distinct (as for reads), and symlinks are not resolved by the plugin.
 - v0 matches exact fingerprints only; no semantic similarity.
-- `approach_rejected` and `api_unavailable` kinds exist in the model but are not wired to tools yet.
+- `approach_rejected` kind exists in the model but is not wired to tools yet; `api_unavailable` is wired only for URL-bearing command failures as described above.
 - Token savings are deliberately not estimated here; the trajectory lab (#4) owns A/B and replay diffs.
 - Future seams: failed_attempts in subagent contract results (#1), active/stale projection into task checkpoints (#3), repeat-failure rates in trajectory regression (#4), fail-closed promotion of high-risk paths (#2).

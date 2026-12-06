@@ -94,6 +94,7 @@ node src/cli.ts [--dir <path>] [--backend sqlite|jsonl] <list | show <id> | stal
     failOpenTimeoutMs: 100
     dir: .ledger          # 账本目录（默认 .ledger）
     commandRetryAfterMs: 300000   # 自动记录的命令事实的重试 TTL
+    apiRetryAfterMs: 60000         # api_unavailable 事实的 TTL（Retry-After 可覆盖）
     commandTools: [bash, pwsh]   # 记录为 command_failed
     readTools: [read]            # 记录为 file_missing
     patchTools: [apply_patch]   # 可归属时逐文件记录；否则整包回退
@@ -201,6 +202,16 @@ commandDependencies:
 
 失败记录保存执行前的观察快照；执行中或执行后才观察到的状态不会回填到这次快照。相关依赖新观察发生变化时允许验证，无关文件变化不影响；允许验证不代表成功，只有成功执行才标为 resolved。其他进程和重启后的实例需要重新接收观察。未配置时保持原行为。
 
+## API 不可用
+
+外部服务不可用导致的失败记为 `api_unavailable`，不再套用 `command_failed`。区别很重要：服务故障是临时外部条件，不是命令、路径或方案被证伪。
+
+v1 只处理命令行里含明确 `http(s)://` URL 的失败；事实按规范化端点键控（`scheme://host[:port]/path`，去掉 query/userinfo/fragment，全局 scope）。触发：HTTP 408/429/5xx、传输失败（`curl` 7/28/52/55/56、`wget` 4、`ECONNREFUSED`、`ECONNRESET`、`ETIMEDOUT`、`EAI_AGAIN`、connection refused/reset 等）。408/429 以外的 HTTP 4xx、TLS 证书错误、`ENOTFOUND`/NXDOMAIN、URL 语法错误、无 URL 的命令仍是 `command_failed` 或按原规则 skip。`curl -f` 22 / `wget` 8 只有在输出暴露 408/429/5xx 时才改道 API；否则保持原 skip。
+
+claim 只点名端点和“服务暂时不可用”，不含 query 或原始命令。重试 TTL 用 `apiRetryAfterMs`（默认 60s）；输出里有 `Retry-After` 头/日期时覆盖它（clamp 1s–1h）。API 事实没有 precondition：同 endpoint 成功一次或 TTL 到期即释放，不接 `fs/observed`。block 文案是“等服务恢复”，warn 是服务专用 advisory。一次调用只会记 `api_unavailable` 或 `command_failed`，绝不双记。预检时 API 事实优先；成功时同时消解 API 与 command 两边的既有事实。显式用户 `commandRecording` 规则仍优先于内置 classifier。
+
+v1 限制：无 URL 的命令（`gh api`、`aws`、自定义 SDK 包装）不记为 API 不可用，仍是普通命令失败；`curl -f` 22 / `wget` 8 没有暴露状态码时也不记。
+
 ## 已知限制与后续
 
 - **单写者 JSONL（旧版）**：`backend: jsonl` 保留 v0 单进程存储，供迁移与调试；该后端不支持多进程并发写。默认的 `backend: sqlite` 是事务性 WAL 存储，带唯一索引、幂等操作收据与崩溃恢复。
@@ -208,6 +219,6 @@ commandDependencies:
 - shell 记录按命令细分：`commandRecording` 内置默认表跳过预期内非零退出（`grep`/`rg` 1–2、`diff` 1–2、`find` 1、测试运行器启动失败、curl/wget HTTP 4xx/5xx），真正的失败仍记录；复合/包装命令回落到 `defaultAction`（默认 record）。详见 [RETRY-CONTRACT.md](RETRY-CONTRACT.md)。
 - patch 的记录粒度是保守的：预检错误列出多个 refusal 时，宿主只给第一个 code，因此保留整包事实；逐文件键使用模型路径拼写 + cwd 作用域，所以 `a.txt` 与 `./a.txt` 仍算不同（与 read 一致），插件不做 symlink 解析。
 - v0 只做指纹精确匹配，无语义相似检索。
-- `approach_rejected`、`api_unavailable` 两类已进数据模型，尚未接线到工具。
+- `approach_rejected` 仍只在数据模型中；`api_unavailable` 已按上文接线到含 URL 的命令失败。
 - 有意不做 token 估算；轨迹实验室（#4）拥有 A/B 与回放 diff。
 - 后续接缝：子代理契约结果携带 failed_attempts（#1）、active/stale 负结论投影进任务检查点（#3）、轨迹回归统计重复失败率（#4）、高风险失败路径提升为 fail-closed 规则（#2）。
